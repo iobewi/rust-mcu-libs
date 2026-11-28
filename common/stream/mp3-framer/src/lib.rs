@@ -50,7 +50,9 @@ impl Header {
         if index == 0 || index == 15 {
             return None;
         }
-        let rates_v1 = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+        let rates_v1 = [
+            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+        ];
         let rates_v2 = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
         let bitrate = 1000
             * if version == MpegVersion::V1 {
@@ -282,7 +284,9 @@ mod tests {
         f.push(&a[..h.length], |_, _| panic!("unconfirmed frame"));
         f.push(&a[..4], |bytes, _| assert_eq!(bytes, &a[..h.length]));
         assert!(f.is_synchronized());
-        f.push(&[0; MAX_FRAME_LEN + 4], |_, _| panic!("invalid next header"));
+        f.push(&[0; MAX_FRAME_LEN + 4], |_, _| {
+            panic!("invalid next header")
+        });
         assert!(!f.is_synchronized());
         f.push(&a[..h.length], |_, _| panic!("unconfirmed frame"));
         let mut count = 0;
