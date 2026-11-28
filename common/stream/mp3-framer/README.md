@@ -29,9 +29,18 @@ borrowed frames. The library does not queue frames or apply backpressure.
 ```rust
 use iobewi_mp3_framer::Framer;
 let mut framer = Framer::new();
-framer.push(&[0xff, 0xfb, 0x94, 0x00], |frame, info| {
+// Synthetic structural fixture, not an audio sample.
+let header = [0xff, 0xfb, 0x94, 0x00];
+let mut data = [0; 388];
+data[..4].copy_from_slice(&header);
+data[384..].copy_from_slice(&header);
+let mut emitted = 0;
+framer.push(&data, |frame, info| {
+    assert_eq!(frame.len(), 384);
     assert_eq!(frame.len(), info.length);
+    emitted += 1;
 });
+assert_eq!(emitted, 1);
 framer.reset();
 ```
 
