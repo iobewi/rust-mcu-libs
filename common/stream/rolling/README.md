@@ -10,6 +10,7 @@ one rebased consumer session. Extracted from USB Radio golden c118e0c.
 - Retain the latest bytes in caller-selected static capacity.
 - Rebase a new session to configurable retained history.
 - Bound producer lead relative to the highest successful consumer read.
+- Offer prefix insertion or all-or-nothing insertion of caller-defined byte blocks.
 - Report Ready, Pending or Expired without advancing consumption on unavailable reads.
 
 ## Non-responsibilities
@@ -26,7 +27,13 @@ caller wraps mutable access in its own synchronization primitive when shared.
 
 `RollingStream<N>::new(retain, max_lead)` requires nonzero capacity and
 `retain <= max_lead <= N`. `push` accepts a prefix bounded by `writable`; the caller
-must preserve any unaccepted suffix. `written` is monotonic across sessions and
+must preserve any unaccepted suffix. `try_push_exact(input)` returns `true` only
+when the entire input is accepted; otherwise it returns `false` without changing
+stored bytes, producer position or session. Empty input succeeds without changes,
+even at position exhaustion. Blocks larger than capacity, current producer allowance
+or remaining absolute position space are rejected. The operation is atomic in the
+all-or-nothing sense, not a concurrency primitive; exclusive access is still required.
+`written` is monotonic across sessions and
 network reconnections. `begin_session` replaces the current session; `end_session`
 removes it. `read(offset, out)` uses session-relative byte offsets and zero-fills
 unavailable output. `Session` exposes the origin and highest consumed position.
@@ -42,7 +49,8 @@ Product composition decides when to expose a consumer after initial buffering.
 
 `cargo check -p iobewi-rolling-stream` and `cargo test -p iobewi-rolling-stream`.
 Tests cover wrap, backpressure, backward reads, unavailable data, rebase and progress
-beyond the former POC file extent. Hardware acceptance belongs to the consumer.
+beyond the former POC file extent, exact block insertion, rejection without mutation,
+empty/oversized blocks and position exhaustion. Hardware acceptance belongs to the consumer.
 
 ## Known limitations
 
@@ -67,7 +75,7 @@ No heap, internal mutex or timer is used.
 ```rust
 use iobewi_rolling_stream::{ReadStatus, RollingStream};
 let mut stream = RollingStream::<1024>::new(512, 768);
-assert_eq!(stream.push(&[0x5a; 512]), 512);
+assert!(stream.try_push_exact(&[0x5a; 512]));
 stream.begin_session();
 let mut sector = [0; 512];
 assert_eq!(stream.read(0, &mut sector), ReadStatus::Ready);
