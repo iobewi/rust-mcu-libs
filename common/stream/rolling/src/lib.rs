@@ -82,6 +82,19 @@ impl<const N: usize> RollingStream<N> {
         n
     }
 
+    /// Insert the entire block or reject it without changing the window or session.
+    ///
+    /// Returns false if the block exceeds `writable()` (capacity, producer lead or
+    /// remaining absolute position space). An empty block succeeds without changes.
+    /// This operation is not a synchronization primitive: callers own exclusive access.
+    pub fn try_push_exact(&mut self, input: &[u8]) -> bool {
+        if input.len() > self.writable() {
+            return false;
+        }
+        self.push(input);
+        true
+    }
+
     /// Relative session read. Unavailable reads fill output with zeroes and do not
     /// advance backpressure. Far-ahead probe policy is deliberately left to callers.
     pub fn read(&mut self, offset: u64, out: &mut [u8]) -> ReadStatus {
@@ -168,6 +181,82 @@ mod tests {
         let mut out = [0; 512];
         assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
         assert_eq!(out, [7; 512]);
+    }
+
+    #[test]
+    fn exact_block_fills_remaining_lead_and_preserves_session() {
+        let mut s = RollingStream::<12>::new(8, 10);
+        assert_eq!(s.push(b"abcdefghijkl"), 12);
+        let session = s.begin_session();
+        assert_eq!(s.writable(), 2);
+        assert!(s.try_push_exact(b"mn"));
+        assert_eq!(s.written(), 14);
+        assert_eq!(s.writable(), 0);
+        assert_eq!(s.session(), Some(session));
+        let mut out = [0; 10];
+        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"efghijklmn");
+    }
+
+    #[test]
+    fn rejected_block_leaves_bytes_and_cursors_unchanged() {
+        let mut s = RollingStream::<12>::new(8, 10);
+        s.push(b"abcdefghijkl");
+        s.begin_session();
+        let before = (s.data, s.written(), s.session(), s.writable());
+        assert!(!s.try_push_exact(b"mno"));
+        assert_eq!((s.data, s.written(), s.session(), s.writable()), before);
+        assert!(s.try_push_exact(b"mn"));
+        let full = (s.data, s.written(), s.session(), s.writable());
+        assert!(!s.try_push_exact(b"o"));
+        assert_eq!((s.data, s.written(), s.session(), s.writable()), full);
+        let mut out = [0; 4];
+        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"efgh");
+        assert!(s.try_push_exact(b"opqr"));
+        assert_eq!(s.read(10, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"opqr");
+    }
+
+    #[test]
+    fn exact_block_wraps_without_a_session() {
+        let mut s = RollingStream::<8>::new(8, 8);
+        assert!(s.try_push_exact(b"abcdef"));
+        assert!(s.try_push_exact(b"ghijkl"));
+        assert_eq!(s.written(), 12);
+        assert_eq!(s.session(), None);
+        assert!(s.try_push_exact(b"mnopqrst"));
+        assert_eq!(s.written(), 20);
+        s.begin_session();
+        let mut out = [0; 8];
+        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"mnopqrst");
+    }
+
+    #[test]
+    fn oversized_and_empty_blocks_without_a_session() {
+        let mut s = RollingStream::<8>::new(4, 6);
+        s.push(b"abcdef");
+        let before = (s.data, s.written(), s.session(), s.writable());
+        assert!(!s.try_push_exact(b"123456789"));
+        assert!(s.try_push_exact(b""));
+        assert_eq!((s.data, s.written(), s.session(), s.writable()), before);
+    }
+
+    #[test]
+    fn position_exhaustion_rejects_whole_block_and_accepts_empty() {
+        let mut s = RollingStream::<8>::new(4, 6);
+        s.written = u64::MAX - 2;
+        let before = (s.data, s.written(), s.session(), s.writable());
+        assert!(!s.try_push_exact(b"abc"));
+        assert_eq!((s.data, s.written(), s.session(), s.writable()), before);
+        assert!(s.try_push_exact(b"ab"));
+        assert_eq!(s.written(), u64::MAX);
+        s.begin_session();
+        let full = (s.data, s.written(), s.session(), s.writable());
+        assert!(!s.try_push_exact(b"c"));
+        assert!(s.try_push_exact(b""));
+        assert_eq!((s.data, s.written(), s.session(), s.writable()), full);
     }
 
     #[test]
