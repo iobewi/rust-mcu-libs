@@ -10,6 +10,7 @@ members = [
   "common/fs/block",
   "common/fs/fat16",
   "common/stream/rolling",
+  "common/stream/mp3-framer",
   "common/usb/msc",
   "common/firmware/layout",
   "common/firmware/slots",
