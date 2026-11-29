@@ -401,7 +401,9 @@ mod tests {
             }
         }
         assert_eq!(checked, 1008);
-        assert!(rejected > 0);
+        // All supported indexed combinations fit their mandatory side information.
+        // The tightest case is MPEG-2, 8 kbps, 24 kHz: 24 bytes vs 23 required.
+        assert_eq!(rejected, 0);
     }
 
     // Independent fixed MPEG-1 Layer III fixtures: 128 kbps, 48 kHz, 384 bytes.
