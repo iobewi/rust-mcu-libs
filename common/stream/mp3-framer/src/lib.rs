@@ -335,7 +335,9 @@ mod tests {
                 MpegVersion::V1,
                 1152_u32,
                 [44100, 48000, 32000],
-                [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+                [
+                    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+                ],
                 [32, 17],
             ),
             (
@@ -412,11 +414,7 @@ mod tests {
     #[test]
     fn rejects_false_and_incompatible_boundaries() {
         let good = tagged_frame(0x21);
-        for boundary in [
-            [0, 0, 0, 0],
-            [0xff, 0xf3, 0x84, 0],
-            [0xff, 0xfb, 0x90, 0],
-        ] {
+        for boundary in [[0, 0, 0, 0], [0xff, 0xf3, 0x84, 0], [0xff, 0xfb, 0x90, 0]] {
             let mut data = [0; 1156];
             data[..4].copy_from_slice(&good[..4]);
             data[384..388].copy_from_slice(&boundary);
