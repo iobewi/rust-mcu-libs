@@ -612,6 +612,47 @@ fn command_status(tag: u32, residue: u32, status: u8) -> [u8; 13] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn read_guard_releases_on_future_cancellation() {
+        use core::future::{Future, pending};
+        use core::task::{Context, Poll, Waker};
+
+        struct Policy {
+            starts: u8,
+            outcome: Option<ReadOutcome>,
+        }
+
+        impl ReadPolicy for Policy {
+            fn command_started(&mut self) {
+                self.starts += 1;
+            }
+
+            fn read_finished(&mut self, outcome: ReadOutcome) {
+                self.outcome = Some(outcome);
+            }
+
+            fn unavailable(&mut self, _: ReadStatus, _: Duration) -> ReadAction {
+                ReadAction::ZeroFill
+            }
+        }
+
+        let mut policy = Policy {
+            starts: 0,
+            outcome: None,
+        };
+        {
+            let future = async {
+                let _guard = ReadGuard::new(&mut policy, ReadCommand { lba: 1, blocks: 2 });
+                pending::<()>().await;
+            };
+            let mut future = core::pin::pin!(future);
+            let mut context = Context::from_waker(Waker::noop());
+            assert_eq!(future.as_mut().poll(&mut context), Poll::Pending);
+        }
+        assert_eq!(policy.starts, 1);
+        assert_eq!(policy.outcome, Some(ReadOutcome::Aborted));
+    }
+
     fn cbw() -> [u8; 31] {
         let mut packet = [0u8; 31];
         packet[..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
