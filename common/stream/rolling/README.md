@@ -33,6 +33,12 @@ stored bytes, producer position or session. Empty input succeeds without changes
 even at position exhaustion. Blocks larger than capacity, current producer allowance
 or remaining absolute position space are rejected. The operation is atomic in the
 all-or-nothing sense, not a concurrency primitive; exclusive access is still required.
+`try_push_overwrite(input)` uses the same atomic block contract but ignores
+consumer lead. It accepts up to N bytes and never changes session cursors.
+`oldest_position()` identifies the physical retained boundary. An overwrite may
+expire a consumer's unread data; switching back to `try_push_exact` does not
+repair an expired session or restore allowance automatically. The application
+owns the choice of policy and any rebase. Bytes are not frame-aligned by this crate.
 `written` is monotonic across sessions and
 network reconnections. `begin_session` replaces the current session; `end_session`
 removes it. `read(offset, out)` uses session-relative byte offsets and zero-fills
