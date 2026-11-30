@@ -1,9 +1,13 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
+use core::future::poll_fn;
 use core::mem::MaybeUninit;
+use core::task::Poll;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use embassy_futures::select::{Either, select};
+use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::{
     Builder, Handler,
@@ -126,17 +130,56 @@ const SENSE_ILLEGAL_REQUEST: u8 = 0x05;
 const ASC_INVALID_OPCODE: u8 = 0x20;
 const ASC_LBA_OUT_OF_RANGE: u8 = 0x21;
 
+struct Resets {
+    bus: AtomicU32,
+    bulk: AtomicU32,
+    waker: AtomicWaker,
+}
+
+impl Resets {
+    const fn new() -> Self {
+        Self {
+            bus: AtomicU32::new(0),
+            bulk: AtomicU32::new(0),
+            waker: AtomicWaker::new(),
+        }
+    }
+
+    fn snapshot(&self) -> (u32, u32) {
+        (
+            self.bus.load(Ordering::Relaxed),
+            self.bulk.load(Ordering::Relaxed),
+        )
+    }
+
+    fn notify(&self, counter: &AtomicU32) {
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.waker.wake();
+    }
+
+    async fn changed(&self, before: (u32, u32)) {
+        poll_fn(|cx| {
+            self.waker.register(cx.waker());
+            if self.snapshot() != before {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
 pub struct State<'a> {
     control: MaybeUninit<Control<'a>>,
-    /// Bus resets seen by the class handler since power-up.
-    resets: AtomicU32,
+    resets: Resets,
 }
 
 impl<'a> State<'a> {
     pub const fn new() -> Self {
         Self {
             control: MaybeUninit::uninit(),
-            resets: AtomicU32::new(0),
+            resets: Resets::new(),
         }
     }
 }
@@ -149,12 +192,12 @@ impl Default for State<'_> {
 
 struct Control<'a> {
     interface: InterfaceNumber,
-    resets: &'a AtomicU32,
+    resets: &'a Resets,
 }
 
 impl Handler for Control<'_> {
     fn reset(&mut self) {
-        self.resets.fetch_add(1, Ordering::Relaxed);
+        self.resets.notify(&self.resets.bus);
     }
 
     fn control_out(&mut self, req: control::Request, _data: &[u8]) -> Option<OutResponse> {
@@ -171,6 +214,7 @@ impl Handler for Control<'_> {
         match req.request {
             MSC_REQ_BULK_ONLY_RESET if req.value == 0 && req.length == 0 => {
                 log::info!("msc: bulk-only reset");
+                self.resets.notify(&self.resets.bulk);
                 Some(OutResponse::Accepted)
             }
             _ => Some(OutResponse::Rejected),
@@ -256,7 +300,7 @@ pub struct MscClass<'d, D: Driver<'d>> {
     write_ep: D::EndpointIn,
     stats: ReadStats,
     identity: InquiryIdentity,
-    resets: &'d AtomicU32,
+    resets: &'d Resets,
 }
 
 impl<'d, D: Driver<'d>> MscClass<'d, D> {
@@ -285,7 +329,7 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
         drop(function);
 
         let State { control, resets } = state;
-        let resets: &'d AtomicU32 = resets;
+        let resets: &'d Resets = resets;
         let control = control.write(Control {
             interface: interface_number,
             resets,
@@ -304,7 +348,7 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
     /// Number of USB bus resets seen by this class's handler. A command in flight is abandoned
     /// when it changes: the host has reset the bus, abandoned that command and re-enumerated.
     pub fn bus_reset_counter(&self) -> &'d AtomicU32 {
-        self.resets
+        &self.resets.bus
     }
 
     pub async fn run<B: ReadOnlyBlockDevice, P: ReadPolicy>(
@@ -438,55 +482,78 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
                         sense = (SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
                         status = 1;
                     } else {
-                        let mut sector = [0u8; SECTOR_SIZE];
-                        let mut sent_total = 0u32;
-                        // The reference is this command's own: a reset that happened before it (the
-                        // host then sent this command on the new bus) must not abandon it.
-                        let resets_at_command = self.resets.load(Ordering::Relaxed);
+                        let resets = self.resets;
+                        let before = resets.snapshot();
                         let mut guard = ReadGuard::new(policy, ReadCommand { lba, blocks });
+                        let transfer = async {
+                            let mut sector = [0u8; SECTOR_SIZE];
+                            let mut sent_total = 0u32;
 
-                        for block in 0..blocks {
-                            let block_lba = lba + block;
-                            let mut pending_logged = false;
-                            let waiting_since = Instant::now();
+                            for block in 0..blocks {
+                                let block_lba = lba + block;
+                                let mut pending_logged = false;
+                                let waiting_since = Instant::now();
 
-                            loop {
-                                match disk.read_sector(block_lba, &mut sector) {
-                                    ReadStatus::Ready => break,
-                                    status => {
-                                        if !pending_logged {
-                                            log::info!(
-                                                "msc: unavailable sector lba={} status={:?}",
-                                                block_lba,
-                                                status
-                                            );
-                                            pending_logged = true;
-                                        }
-                                        match guard
-                                            .policy
-                                            .unavailable(status, waiting_since.elapsed())
-                                        {
-                                            ReadAction::RetryAfter(delay) => {
-                                                Timer::after(delay).await;
-                                                self.abandon_on_bus_reset(resets_at_command)?;
+                                loop {
+                                    if resets.snapshot() != before {
+                                        return Ok(());
+                                    }
+                                    match disk.read_sector(block_lba, &mut sector) {
+                                        ReadStatus::Ready => break,
+                                        status => {
+                                            if !pending_logged {
+                                                log::info!(
+                                                    "msc: unavailable sector lba={} status={:?}",
+                                                    block_lba,
+                                                    status
+                                                );
+                                                pending_logged = true;
                                             }
-                                            ReadAction::ZeroFill => break,
+                                            match guard
+                                                .policy
+                                                .unavailable(status, waiting_since.elapsed())
+                                            {
+                                                ReadAction::RetryAfter(delay) => {
+                                                    Timer::after(delay).await;
+                                                }
+                                                ReadAction::ZeroFill => break,
+                                            }
                                         }
                                     }
                                 }
+
+                                if resets.snapshot() != before {
+                                    return Ok(());
+                                }
+                                self.write_bytes(&sector).await?;
+                                sent_total += SECTOR_SIZE as u32;
                             }
 
-                            // A reset while waiting re-enabled the endpoints in a new
-                            // configuration: do not push this command's data into it.
-                            self.abandon_on_bus_reset(resets_at_command)?;
-                            self.write_bytes(&sector).await?;
-                            sent_total += SECTOR_SIZE as u32;
+                            if resets.snapshot() != before {
+                                return Ok(());
+                            }
+                            residue = residue.saturating_sub(sent_total);
+                            self.send_csw(cbw.tag, residue, status).await
+                        };
+                        let result = select(resets.changed(before), transfer).await;
+                        let after = resets.snapshot();
+                        if after.0 != before.0 {
+                            log::info!("msc: bus reset during a command: abandoning it");
+                            return Err(EndpointError::Disabled);
                         }
-
-                        residue = residue.saturating_sub(sent_total);
-                        self.abandon_on_bus_reset(resets_at_command)?;
-                        self.send_csw(cbw.tag, residue, status).await?;
-                        self.abandon_on_bus_reset(resets_at_command)?;
+                        if after.1 != before.1 {
+                            // BOT reset abandons this read, not the physical USB session.
+                            // The host owns the remaining BOT reset recovery (clear halts).
+                            sense = (0, 0);
+                            continue;
+                        }
+                        match result {
+                            Either::First(()) => {
+                                // A reset was observed even if counters have since wrapped.
+                                return Err(EndpointError::Disabled);
+                            }
+                            Either::Second(result) => result?,
+                        }
                         guard.outcome = ReadOutcome::Completed;
                         continue;
                     }
@@ -504,15 +571,6 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
             }
 
             self.send_csw(cbw.tag, residue, status).await?;
-        }
-    }
-
-    fn abandon_on_bus_reset(&self, resets_at_command: u32) -> Result<(), EndpointError> {
-        if self.resets.load(Ordering::Relaxed) == resets_at_command {
-            Ok(())
-        } else {
-            log::info!("msc: bus reset during a command: abandoning it");
-            Err(EndpointError::Disabled)
         }
     }
 
