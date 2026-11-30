@@ -3,8 +3,8 @@
 
 use core::future::poll_fn;
 use core::mem::MaybeUninit;
-use core::task::Poll;
 use core::sync::atomic::{AtomicU32, Ordering};
+use core::task::Poll;
 
 use embassy_futures::select::{Either, select};
 use embassy_sync::waitqueue::AtomicWaker;
