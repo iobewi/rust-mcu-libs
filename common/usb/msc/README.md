@@ -45,6 +45,15 @@ READ(10) that passes the range check, before its first sector. A policy that mus
 of a whole command, because the host aborts a command after its own timeout whatever the number
 of sectors it asked for, records the instant there and applies its budget to the command instead
 of to each sector. `elapsed` keeps its per-sector meaning for policies that do not use it.
+`read_started(ReadCommand { lba, blocks })` replaces the direct invocation of
+`command_started`; its default calls that historical hook. Each announced read
+has one matching `read_finished(ReadOutcome)` on success, error, reset abandonment
+or future drop. `Completed` means data packets and CSW were sent successfully,
+not that every sector was available. The guard releases synchronously on drop;
+it does not imply asynchronous session cleanup. Invalid ranges are not announced;
+valid zero-block reads are announced. Callbacks must not hold locks across awaits.
+A pending endpoint operation retains the guard until the operation returns or the
+future is dropped; this API does not add a transport timeout.
 
 `run` returns `Error::UnsupportedCapacity` before starting any session if the
 inclusive last LBA is `u32::MAX`, since READ FORMAT CAPACITIES cannot represent
