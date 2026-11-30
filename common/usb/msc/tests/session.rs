@@ -17,6 +17,8 @@ struct Traffic {
     input: VecDeque<Result<Vec<u8>, EndpointError>>,
     output: Vec<Vec<u8>>,
     enables: usize,
+    fail_write_at: Option<usize>,
+    suspend_write_at: Option<usize>,
     /// Number of OUT reads the class has issued, and a hook called before each one is answered.
     reads: usize,
     on_read: Option<Box<dyn FnMut(usize)>>,
@@ -54,6 +56,20 @@ impl EndpointOut for FakeEndpoint {
 impl EndpointIn for FakeEndpoint {
     async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
         assert!(buf.len() <= self.info.max_packet_size as usize);
+        let (fail, suspend) = {
+            let traffic = self.traffic.borrow();
+            let index = traffic.output.len();
+            (
+                traffic.fail_write_at == Some(index),
+                traffic.suspend_write_at == Some(index),
+            )
+        };
+        if fail {
+            return Err(EndpointError::BufferOverflow);
+        }
+        if suspend {
+            std::future::pending::<()>().await;
+        }
         self.traffic.borrow_mut().output.push(buf.to_vec());
         Ok(())
     }
@@ -763,4 +779,107 @@ fn read_lifecycle_reports_validated_ranges_and_completed_csw() {
     );
     assert!(traffic.borrow().output.contains(&csw(1, 0, 0)));
     assert!(traffic.borrow().output.contains(&csw(4, 0, 0)));
+}
+
+#[derive(Clone, Default)]
+struct LifecyclePolicy(
+    Rc<RefCell<Vec<Result<iobewi_usb_msc::ReadCommand, iobewi_usb_msc::ReadOutcome>>>>,
+);
+
+impl ReadPolicy for LifecyclePolicy {
+    fn read_started(&mut self, command: iobewi_usb_msc::ReadCommand) {
+        self.0.borrow_mut().push(Ok(command));
+    }
+
+    fn read_finished(&mut self, outcome: iobewi_usb_msc::ReadOutcome) {
+        self.0.borrow_mut().push(Err(outcome));
+    }
+
+    fn unavailable(&mut self, _: ReadStatus, _: Duration) -> ReadAction {
+        ReadAction::ZeroFill
+    }
+}
+
+#[test]
+fn real_msc_future_releases_read_on_cancellation() {
+    use iobewi_usb_msc::{ReadCommand, ReadOutcome};
+
+    let shared = Rc::new(RefCell::new(Traffic {
+        input: VecDeque::from([Ok(read(1, 512, 0, 1))]),
+        suspend_write_at: Some(0),
+        ..Default::default()
+    }));
+    let mut state = State::new();
+    let mut config = [0; 256];
+    let mut bos = [0; 256];
+    let mut msos = [0; 256];
+    let mut control = [0; 64];
+    let mut builder = Builder::new(
+        FakeDriver(shared.clone()),
+        Config::new(0x1234, 0x5678),
+        &mut config,
+        &mut bos,
+        &mut msos,
+        &mut control,
+    );
+    let mut class = MscClass::new(&mut builder, &mut state, ID);
+    let _usb = builder.build();
+    let mut disk = Disk::default();
+    let mut policy = LifecyclePolicy::default();
+    let events = policy.0.clone();
+    {
+        let mut future = std::pin::pin!(class.run(&mut disk, &mut policy));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(*events.borrow(), [Ok(ReadCommand { lba: 0, blocks: 1 })]);
+        assert!(shared.borrow().output.is_empty());
+    }
+    assert_eq!(
+        *events.borrow(),
+        [
+            Ok(ReadCommand { lba: 0, blocks: 1 }),
+            Err(ReadOutcome::Aborted),
+        ]
+    );
+}
+
+#[test]
+fn endpoint_errors_in_data_and_csw_release_read_once() {
+    use iobewi_usb_msc::{ReadCommand, ReadOutcome};
+
+    for fail_at in [0, 8] {
+        let shared = Rc::new(RefCell::new(Traffic {
+            input: VecDeque::from([Ok(read(1, 512, 0, 1))]),
+            fail_write_at: Some(fail_at),
+            ..Default::default()
+        }));
+        let mut state = State::new();
+        let mut config = [0; 256];
+        let mut bos = [0; 256];
+        let mut msos = [0; 256];
+        let mut control = [0; 64];
+        let mut builder = Builder::new(
+            FakeDriver(shared.clone()),
+            Config::new(0x1234, 0x5678),
+            &mut config,
+            &mut bos,
+            &mut msos,
+            &mut control,
+        );
+        let mut class = MscClass::new(&mut builder, &mut state, ID);
+        let _usb = builder.build();
+        let mut disk = Disk::default();
+        let mut policy = LifecyclePolicy::default();
+        let result = block_on(class.run(&mut disk, &mut policy));
+        assert_eq!(result, Err(Error::Endpoint(EndpointError::BufferOverflow)));
+        assert_eq!(
+            *policy.0.borrow(),
+            [
+                Ok(ReadCommand { lba: 0, blocks: 1 }),
+                Err(ReadOutcome::Aborted),
+            ]
+        );
+        assert_eq!(shared.borrow().output.len(), fail_at);
+        assert_eq!(disk.events, ["begin", "read:0", "end"]);
+    }
 }
