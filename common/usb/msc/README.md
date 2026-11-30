@@ -45,6 +45,15 @@ READ(10) that passes the range check, before its first sector. A policy that mus
 of a whole command, because the host aborts a command after its own timeout whatever the number
 of sectors it asked for, records the instant there and applies its budget to the command instead
 of to each sector. `elapsed` keeps its per-sector meaning for policies that do not use it.
+`read_started(ReadCommand { lba, blocks })` replaces the direct invocation of
+`command_started`; its default calls that historical hook. Each announced read
+has one matching `read_finished(ReadOutcome)` on success, error, reset abandonment
+or future drop. `Completed` means data packets and CSW were sent successfully,
+not that every sector was available. The guard releases synchronously on drop;
+it does not imply asynchronous session cleanup. Invalid ranges are not announced;
+valid zero-block reads are announced. Callbacks must not hold locks across awaits.
+A pending endpoint operation retains the guard until it returns, a reset is
+observed or the future is dropped; this API does not add a transport timeout.
 
 `run` returns `Error::UnsupportedCapacity` before starting any session if the
 inclusive last LBA is `u32::MAX`, since READ FORMAT CAPACITIES cannot represent
@@ -61,9 +70,9 @@ call `end_session` before returning. A future cancelled externally does not run
 an asynchronous cleanup or guarantee an `end_session` call.
 
 During READ(10), sector reads are non-blocking. The class retries only as directed
-by the policy, then sends sector bytes in 64-byte packets. If a policy chooses
-unbounded retries, bus disable is observed only when endpoint I/O is next reached;
-the class does not impose an independent timeout or cancellation check.
+by the policy, then sends sector bytes in 64-byte packets. Reset notifications
+can cancel pending READ(10) operations; the class does not impose an independent
+transport timeout.
 
 ## Validation
 
@@ -73,16 +82,23 @@ supported capacity boundary; fake-driver consumer dialogues exercise actual endp
 traffic and session callbacks. Supported-target compilation and physical USB-host evidence are required for
 complete qualification.
 
-## Bus reset during a command
+## Reset during READ(10)
 
-The class handler counts USB bus resets (`MscClass::bus_reset_counter`). A READ(10) that is
-waiting for data when the host resets the bus is abandoned at once: the host has abandoned that
-command and re-enumerated, the endpoints are enabled again in the new configuration, and pushing the
-old command's data and status there would desynchronise the new session and keep the class from
-reading the host's next command. The session ends as for an endpoint disable and restarts.
-Commands waiting on an endpoint are not affected: the endpoint returns `Disabled` by itself.
-The reference count is taken **per command**, as the command starts: a reset that happened before it (the
-host then sent the command on the new bus) does not abandon it.
+The class handler tracks bus resets and valid MSC Bulk-Only Reset requests
+separately. A READ(10) captures both generations before its lifecycle callback.
+An Embassy waker notifies the command worker when either generation changes;
+the reset wait races the data stage and CSW, including a pending sector retry
+or endpoint write. The read guard reports Aborted exactly once when cancelled.
+The worker checks the generations again before reporting Completed.
+
+A bus reset ends the session as an endpoint disable. A Bulk-Only Reset abandons
+the current READ(10), clears its sense state and resumes waiting for a CBW
+without ending the USB session. The host still owns the remaining BOT reset
+recovery (clear endpoint halts). This is not a full BOT recovery implementation
+or a guarantee that bytes already submitted to the hardware are withdrawn.
+A reset observed before a new command is not replayed into that command.
+
+`MscClass::bus_reset_counter` continues to count bus resets only.
 
 ## Known limitations
 
@@ -95,7 +111,8 @@ host then sent the command on the new bus) does not abandon it.
   by the parser although only LUN zero is advertised and CDB lengths are not
   validated per opcode. Unsupported opcodes report illegal request/invalid opcode.
 - Malformed CBWs and non-31-byte packets are ignored without endpoint stall or
-  BOT recovery. BULK-ONLY RESET is acknowledged without worker/command-state reset.
+  BOT recovery. BULK-ONLY RESET cancels an active READ(10); other SCSI
+  commands and the full BOT phase-error/recovery matrix are outside this contract.
 - No BOT phase-error matrix, write commands, READ(12), allocation-length handling
   in SCSI CDBs, or terminating data-stage ZLP logic.
 - READ(10) sends the requested sector count without bounding it by CBW transfer

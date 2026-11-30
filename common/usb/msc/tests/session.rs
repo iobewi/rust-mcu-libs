@@ -17,6 +17,8 @@ struct Traffic {
     input: VecDeque<Result<Vec<u8>, EndpointError>>,
     output: Vec<Vec<u8>>,
     enables: usize,
+    fail_write_at: Option<usize>,
+    suspend_write_at: Option<usize>,
     /// Number of OUT reads the class has issued, and a hook called before each one is answered.
     reads: usize,
     on_read: Option<Box<dyn FnMut(usize)>>,
@@ -54,6 +56,20 @@ impl EndpointOut for FakeEndpoint {
 impl EndpointIn for FakeEndpoint {
     async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
         assert!(buf.len() <= self.info.max_packet_size as usize);
+        let (fail, suspend) = {
+            let traffic = self.traffic.borrow();
+            let index = traffic.output.len();
+            (
+                traffic.fail_write_at == Some(index),
+                traffic.suspend_write_at == Some(index),
+            )
+        };
+        if fail {
+            return Err(EndpointError::BufferOverflow);
+        }
+        if suspend {
+            std::future::pending::<()>().await;
+        }
         self.traffic.borrow_mut().output.push(buf.to_vec());
         Ok(())
     }
@@ -600,8 +616,15 @@ fn bus_reset_while_waiting_abandons_the_command_and_serves_the_next_one() {
     struct ResetsOnFirstWait<'a> {
         counter: &'a AtomicU32,
         waits: usize,
+        events: Vec<Result<iobewi_usb_msc::ReadCommand, iobewi_usb_msc::ReadOutcome>>,
     }
     impl ReadPolicy for ResetsOnFirstWait<'_> {
+        fn read_started(&mut self, command: iobewi_usb_msc::ReadCommand) {
+            self.events.push(Ok(command));
+        }
+        fn read_finished(&mut self, outcome: iobewi_usb_msc::ReadOutcome) {
+            self.events.push(Err(outcome));
+        }
         fn unavailable(&mut self, _: ReadStatus, _: Duration) -> ReadAction {
             self.waits += 1;
             if self.waits == 1 {
@@ -637,6 +660,7 @@ fn bus_reset_while_waiting_abandons_the_command_and_serves_the_next_one() {
     let mut policy = ResetsOnFirstWait {
         counter: class.bus_reset_counter(),
         waits: 0,
+        events: Vec::new(),
     };
     let mut disk = Disk {
         last: 100,
@@ -650,6 +674,13 @@ fn bus_reset_while_waiting_abandons_the_command_and_serves_the_next_one() {
     assert_eq!(shared.borrow().output, vec![csw(2, 0, 0)]);
     assert_eq!(disk.events, ["begin", "read:0", "end", "begin", "end"]);
     assert_eq!(policy.waits, 1);
+    assert_eq!(
+        policy.events,
+        [
+            Ok(iobewi_usb_msc::ReadCommand { lba: 0, blocks: 4 }),
+            Err(iobewi_usb_msc::ReadOutcome::Aborted),
+        ]
+    );
 }
 
 /// A bus reset that happened before a command must not abandon that command: the host reset the bus
@@ -699,4 +730,156 @@ fn a_bus_reset_before_a_command_does_not_abandon_it() {
     assert_eq!(out.iter().filter(|p| p.starts_with(b"USBS")).count(), 2);
     assert!(out.contains(&csw(2, 0, 0)));
     assert_eq!(disk.events, ["begin", "read:0", "read:1", "end"]);
+}
+
+#[test]
+fn read_lifecycle_reports_validated_ranges_and_completed_csw() {
+    use iobewi_usb_msc::{ReadCommand, ReadOutcome};
+
+    #[derive(Default)]
+    struct Lifecycle(Vec<Result<ReadCommand, ReadOutcome>>);
+
+    impl ReadPolicy for Lifecycle {
+        fn read_started(&mut self, command: ReadCommand) {
+            self.0.push(Ok(command));
+        }
+
+        fn read_finished(&mut self, outcome: ReadOutcome) {
+            self.0.push(Err(outcome));
+        }
+
+        fn unavailable(&mut self, _: ReadStatus, _: Duration) -> ReadAction {
+            ReadAction::ZeroFill
+        }
+    }
+
+    let mut disk = Disk {
+        last: 10,
+        ..Default::default()
+    };
+    let mut policy = Lifecycle::default();
+    let traffic = finished(
+        vec![
+            read(1, 1024, 2, 2),
+            read(2, 512, 11, 1),
+            command(3, 0, 0),
+            read(4, 0, 4, 0),
+        ],
+        &mut disk,
+        &mut policy,
+    );
+    assert_eq!(
+        policy.0,
+        [
+            Ok(ReadCommand { lba: 2, blocks: 2 }),
+            Err(ReadOutcome::Completed),
+            Ok(ReadCommand { lba: 4, blocks: 0 }),
+            Err(ReadOutcome::Completed),
+        ]
+    );
+    assert!(traffic.borrow().output.contains(&csw(1, 0, 0)));
+    assert!(traffic.borrow().output.contains(&csw(4, 0, 0)));
+}
+
+#[derive(Clone, Default)]
+struct LifecyclePolicy(
+    Rc<RefCell<Vec<Result<iobewi_usb_msc::ReadCommand, iobewi_usb_msc::ReadOutcome>>>>,
+);
+
+impl ReadPolicy for LifecyclePolicy {
+    fn read_started(&mut self, command: iobewi_usb_msc::ReadCommand) {
+        self.0.borrow_mut().push(Ok(command));
+    }
+
+    fn read_finished(&mut self, outcome: iobewi_usb_msc::ReadOutcome) {
+        self.0.borrow_mut().push(Err(outcome));
+    }
+
+    fn unavailable(&mut self, _: ReadStatus, _: Duration) -> ReadAction {
+        ReadAction::ZeroFill
+    }
+}
+
+#[test]
+fn real_msc_future_releases_read_on_cancellation() {
+    use iobewi_usb_msc::{ReadCommand, ReadOutcome};
+
+    let shared = Rc::new(RefCell::new(Traffic {
+        input: VecDeque::from([Ok(read(1, 512, 0, 1))]),
+        suspend_write_at: Some(0),
+        ..Default::default()
+    }));
+    let mut state = State::new();
+    let mut config = [0; 256];
+    let mut bos = [0; 256];
+    let mut msos = [0; 256];
+    let mut control = [0; 64];
+    let mut builder = Builder::new(
+        FakeDriver(shared.clone()),
+        Config::new(0x1234, 0x5678),
+        &mut config,
+        &mut bos,
+        &mut msos,
+        &mut control,
+    );
+    let mut class = MscClass::new(&mut builder, &mut state, ID);
+    let _usb = builder.build();
+    let mut disk = Disk::default();
+    let mut policy = LifecyclePolicy::default();
+    let events = policy.0.clone();
+    {
+        let mut future = std::pin::pin!(class.run(&mut disk, &mut policy));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(*events.borrow(), [Ok(ReadCommand { lba: 0, blocks: 1 })]);
+        assert!(shared.borrow().output.is_empty());
+    }
+    assert_eq!(
+        *events.borrow(),
+        [
+            Ok(ReadCommand { lba: 0, blocks: 1 }),
+            Err(ReadOutcome::Aborted),
+        ]
+    );
+}
+
+#[test]
+fn endpoint_errors_in_data_and_csw_release_read_once() {
+    use iobewi_usb_msc::{ReadCommand, ReadOutcome};
+
+    for fail_at in [0, 8] {
+        let shared = Rc::new(RefCell::new(Traffic {
+            input: VecDeque::from([Ok(read(1, 512, 0, 1))]),
+            fail_write_at: Some(fail_at),
+            ..Default::default()
+        }));
+        let mut state = State::new();
+        let mut config = [0; 256];
+        let mut bos = [0; 256];
+        let mut msos = [0; 256];
+        let mut control = [0; 64];
+        let mut builder = Builder::new(
+            FakeDriver(shared.clone()),
+            Config::new(0x1234, 0x5678),
+            &mut config,
+            &mut bos,
+            &mut msos,
+            &mut control,
+        );
+        let mut class = MscClass::new(&mut builder, &mut state, ID);
+        let _usb = builder.build();
+        let mut disk = Disk::default();
+        let mut policy = LifecyclePolicy::default();
+        let result = block_on(class.run(&mut disk, &mut policy));
+        assert_eq!(result, Err(Error::Endpoint(EndpointError::BufferOverflow)));
+        assert_eq!(
+            *policy.0.borrow(),
+            [
+                Ok(ReadCommand { lba: 0, blocks: 1 }),
+                Err(ReadOutcome::Aborted),
+            ]
+        );
+        assert_eq!(shared.borrow().output.len(), fail_at);
+        assert_eq!(disk.events, ["begin", "read:0", "end"]);
+    }
 }

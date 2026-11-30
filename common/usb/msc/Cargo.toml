@@ -14,10 +14,11 @@ usb-debug = ["embassy-usb/log"]
 iobewi-block = { path = "../../fs/block" }
 embassy-usb = { version = "0.6.0", default-features = false }
 embassy-time = { version = "0.5.1", default-features = false }
+embassy-futures = "0.1.2"
+embassy-sync = "0.8.0"
 log = { version = "0.4", default-features = false }
 
 [dev-dependencies]
-embassy-futures = "0.1.2"
 iobewi-fat16 = { path = "../../fs/fat16" }
 iobewi-rolling-stream = { path = "../../stream/rolling" }
 embassy-time = { version = "0.5.1", features = ["std", "generic-queue-8"] }
