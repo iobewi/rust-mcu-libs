@@ -49,6 +49,20 @@ pub enum ReadAction {
     ZeroFill,
 }
 
+/// Validated READ(10) range, including zero-block commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadCommand {
+    pub lba: u32,
+    pub blocks: u32,
+}
+
+/// Transport outcome, not a guarantee of non-zero or decoded data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOutcome {
+    Completed,
+    Aborted,
+}
+
 /// Product-owned retry, timeout and stale-data policy.
 pub trait ReadPolicy {
     /// Called at the start of every READ(10) command, before its first sector.
@@ -59,8 +73,40 @@ pub trait ReadPolicy {
     /// nothing, so existing per-sector policies are unaffected.
     fn command_started(&mut self) {}
 
+    /// Called before the first sector of an in-range READ(10).
+    /// The default preserves the historical command-start callback.
+    fn read_started(&mut self, _command: ReadCommand) {
+        self.command_started();
+    }
+
+    /// Exactly once after each read_started, including errors and future drop.
+    /// Completed means the data stage and CSW were sent successfully.
+    fn read_finished(&mut self, _outcome: ReadOutcome) {}
+
     /// Called only for Pending or Expired; elapsed is measured from the first read of this sector.
     fn unavailable(&mut self, status: ReadStatus, elapsed: Duration) -> ReadAction;
+}
+
+// Owns the policy borrow across asynchronous transport operations, not a lock.
+struct ReadGuard<'a, P: ReadPolicy> {
+    policy: &'a mut P,
+    outcome: ReadOutcome,
+}
+
+impl<'a, P: ReadPolicy> ReadGuard<'a, P> {
+    fn new(policy: &'a mut P, command: ReadCommand) -> Self {
+        policy.read_started(command);
+        Self {
+            policy,
+            outcome: ReadOutcome::Aborted,
+        }
+    }
+}
+
+impl<P: ReadPolicy> Drop for ReadGuard<'_, P> {
+    fn drop(&mut self) {
+        self.policy.read_finished(self.outcome);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,7 +443,7 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
                         // The reference is this command's own: a reset that happened before it (the
                         // host then sent this command on the new bus) must not abandon it.
                         let resets_at_command = self.resets.load(Ordering::Relaxed);
-                        policy.command_started();
+                        let mut guard = ReadGuard::new(policy, ReadCommand { lba, blocks });
 
                         for block in 0..blocks {
                             let block_lba = lba + block;
@@ -416,7 +462,10 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
                                             );
                                             pending_logged = true;
                                         }
-                                        match policy.unavailable(status, waiting_since.elapsed()) {
+                                        match guard
+                                            .policy
+                                            .unavailable(status, waiting_since.elapsed())
+                                        {
                                             ReadAction::RetryAfter(delay) => {
                                                 Timer::after(delay).await;
                                                 self.abandon_on_bus_reset(resets_at_command)?;
@@ -435,6 +484,11 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
                         }
 
                         residue = residue.saturating_sub(sent_total);
+                        self.abandon_on_bus_reset(resets_at_command)?;
+                        self.send_csw(cbw.tag, residue, status).await?;
+                        self.abandon_on_bus_reset(resets_at_command)?;
+                        guard.outcome = ReadOutcome::Completed;
+                        continue;
                     }
                 }
 
