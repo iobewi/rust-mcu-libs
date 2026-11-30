@@ -711,6 +711,67 @@ mod tests {
         assert_eq!(policy.outcome, Some(ReadOutcome::Aborted));
     }
 
+    #[test]
+    fn bulk_only_reset_wakes_pending_read_and_releases_guard() {
+        use core::future::{Future, pending};
+        use core::task::{Context, Poll, Waker};
+
+        struct Policy(Option<ReadOutcome>);
+
+        impl ReadPolicy for Policy {
+            fn read_finished(&mut self, outcome: ReadOutcome) {
+                assert!(self.0.replace(outcome).is_none());
+            }
+
+            fn unavailable(&mut self, _: ReadStatus, _: Duration) -> ReadAction {
+                ReadAction::ZeroFill
+            }
+        }
+
+        let resets = Resets::new();
+        let mut control = Control {
+            interface: InterfaceNumber(0),
+            resets: &resets,
+        };
+        let before = resets.snapshot();
+        let mut policy = Policy(None);
+        {
+            let future = async {
+                let _guard = ReadGuard::new(&mut policy, ReadCommand { lba: 1, blocks: 2 });
+                select(resets.changed(before), pending::<()>()).await
+            };
+            let mut future = core::pin::pin!(future);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+
+            // Invalid reset requests must neither abort the read nor affect bus resets.
+            let invalid = control::Request::parse(&[0x21, 0xff, 1, 0, 0, 0, 0, 0]);
+            assert!(matches!(
+                control.control_out(invalid, &[]),
+                Some(OutResponse::Rejected)
+            ));
+            assert_eq!(resets.snapshot(), before);
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+
+            let valid = control::Request::parse(&[0x21, 0xff, 0, 0, 0, 0, 0, 0]);
+            assert!(matches!(
+                control.control_out(valid, &[]),
+                Some(OutResponse::Accepted)
+            ));
+            assert_eq!(resets.snapshot(), (before.0, before.1 + 1));
+            assert!(matches!(
+                future.as_mut().poll(&mut cx),
+                Poll::Ready(Either::First(()))
+            ));
+        }
+        assert_eq!(policy.0, Some(ReadOutcome::Aborted));
+
+        // A new read captures the new generation, so the previous reset is not replayed.
+        let mut next = core::pin::pin!(resets.changed(resets.snapshot()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+    }
+
     fn cbw() -> [u8; 31] {
         let mut packet = [0u8; 31];
         packet[..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
