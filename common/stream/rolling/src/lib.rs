@@ -43,6 +43,11 @@ impl<const N: usize> RollingStream<N> {
     pub fn written(&self) -> u64 {
         self.written
     }
+    /// Oldest absolute byte position still physically retained.
+    pub fn oldest_position(&self) -> u64 {
+        self.written.saturating_sub(N as u64)
+    }
+
     pub fn session(&self) -> Option<Session> {
         self.session
     }
@@ -74,12 +79,18 @@ impl<const N: usize> RollingStream<N> {
     /// Returns the accepted prefix length; callers must retain any remaining input.
     pub fn push(&mut self, input: &[u8]) -> usize {
         let n = input.len().min(self.writable());
+        self.copy_block(&input[..n]);
+        n
+    }
+
+    // Caller has checked capacity and absolute position space.
+    fn copy_block(&mut self, input: &[u8]) {
+        let n = input.len();
         let pos = (self.written % N as u64) as usize;
         let first = n.min(N - pos);
         self.data[pos..pos + first].copy_from_slice(&input[..first]);
         self.data[..n - first].copy_from_slice(&input[first..n]);
         self.written += n as u64;
-        n
     }
 
     /// Insert the entire block or reject it without changing the window or session.
@@ -92,6 +103,19 @@ impl<const N: usize> RollingStream<N> {
             return false;
         }
         self.push(input);
+        true
+    }
+
+    /// Insert an entire block, ignoring consumer backpressure.
+    ///
+    /// Old bytes may expire; the consumer session and its cursors are unchanged.
+    /// Reject oversized blocks or absolute position overflow without mutation.
+    /// Empty blocks succeed without mutation. Exclusive access is required.
+    pub fn try_push_overwrite(&mut self, input: &[u8]) -> bool {
+        if input.len() > N || input.len() as u64 > u64::MAX - self.written {
+            return false;
+        }
+        self.copy_block(input);
         true
     }
 
@@ -111,7 +135,7 @@ impl<const N: usize> RollingStream<N> {
         if end > self.written {
             return ReadStatus::Pending;
         }
-        if start < self.written.saturating_sub(N as u64) {
+        if start < self.oldest_position() {
             return ReadStatus::Expired;
         }
         let pos = (start % N as u64) as usize;
@@ -257,6 +281,62 @@ mod tests {
         assert!(!s.try_push_exact(b"c"));
         assert!(s.try_push_exact(b""));
         assert_eq!((s.data, s.written(), s.session(), s.writable()), full);
+    }
+
+    #[test]
+    fn overwrite_ignores_lead_but_preserves_session_and_retained_bytes() {
+        let mut s = RollingStream::<12>::new(8, 10);
+        assert!(s.try_push_exact(b"abcdefghijkl"));
+        let session = s.begin_session();
+        assert!(s.try_push_overwrite(b"mnopqr"));
+        assert_eq!(s.written(), 18);
+        assert_eq!(s.oldest_position(), 6);
+        assert_eq!(s.session(), Some(session));
+        assert_eq!(s.writable(), 0);
+        let mut out = [0; 4];
+        assert_eq!(s.read(0, &mut out), ReadStatus::Expired);
+        assert_eq!(out, [0; 4]);
+        assert_eq!(s.session(), Some(session));
+        assert_eq!(s.read(2, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"ghij");
+        assert_eq!(s.writable(), 2);
+        assert!(s.try_push_exact(b"st"));
+        assert_eq!(s.read(6, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"klmn");
+    }
+
+    #[test]
+    fn overwrite_full_capacity_and_rejection_are_atomic() {
+        let mut s = RollingStream::<8>::new(4, 6);
+        s.push(b"abc");
+        s.begin_session();
+        let before = (s.data, s.written(), s.session());
+        assert!(s.try_push_overwrite(b""));
+        assert!(!s.try_push_overwrite(b"123456789"));
+        assert_eq!((s.data, s.written(), s.session()), before);
+        assert!(s.try_push_overwrite(b"12345678"));
+        assert_eq!(s.session(), before.2);
+        assert_eq!(s.oldest_position(), 3);
+        s.end_session();
+        s.begin_session();
+        let mut out = [0; 4];
+        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"5678");
+    }
+
+    #[test]
+    fn overwrite_position_exhaustion_is_atomic() {
+        let mut s = RollingStream::<8>::new(4, 6);
+        s.written = u64::MAX - 2;
+        s.begin_session();
+        let before = (s.data, s.written(), s.session());
+        assert!(!s.try_push_overwrite(b"abc"));
+        assert_eq!((s.data, s.written(), s.session()), before);
+        assert!(s.try_push_overwrite(b"ab"));
+        let full = (s.data, s.written(), s.session());
+        assert!(s.try_push_overwrite(b""));
+        assert!(!s.try_push_overwrite(b"c"));
+        assert_eq!((s.data, s.written(), s.session()), full);
     }
 
     #[test]
