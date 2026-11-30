@@ -600,8 +600,15 @@ fn bus_reset_while_waiting_abandons_the_command_and_serves_the_next_one() {
     struct ResetsOnFirstWait<'a> {
         counter: &'a AtomicU32,
         waits: usize,
+        events: Vec<Result<iobewi_usb_msc::ReadCommand, iobewi_usb_msc::ReadOutcome>>,
     }
     impl ReadPolicy for ResetsOnFirstWait<'_> {
+        fn read_started(&mut self, command: iobewi_usb_msc::ReadCommand) {
+            self.events.push(Ok(command));
+        }
+        fn read_finished(&mut self, outcome: iobewi_usb_msc::ReadOutcome) {
+            self.events.push(Err(outcome));
+        }
         fn unavailable(&mut self, _: ReadStatus, _: Duration) -> ReadAction {
             self.waits += 1;
             if self.waits == 1 {
@@ -637,6 +644,7 @@ fn bus_reset_while_waiting_abandons_the_command_and_serves_the_next_one() {
     let mut policy = ResetsOnFirstWait {
         counter: class.bus_reset_counter(),
         waits: 0,
+        events: Vec::new(),
     };
     let mut disk = Disk {
         last: 100,
@@ -650,6 +658,13 @@ fn bus_reset_while_waiting_abandons_the_command_and_serves_the_next_one() {
     assert_eq!(shared.borrow().output, vec![csw(2, 0, 0)]);
     assert_eq!(disk.events, ["begin", "read:0", "end", "begin", "end"]);
     assert_eq!(policy.waits, 1);
+    assert_eq!(
+        policy.events,
+        [
+            Ok(iobewi_usb_msc::ReadCommand { lba: 0, blocks: 4 }),
+            Err(iobewi_usb_msc::ReadOutcome::Aborted),
+        ]
+    );
 }
 
 /// A bus reset that happened before a command must not abandon that command: the host reset the bus
@@ -699,4 +714,53 @@ fn a_bus_reset_before_a_command_does_not_abandon_it() {
     assert_eq!(out.iter().filter(|p| p.starts_with(b"USBS")).count(), 2);
     assert!(out.contains(&csw(2, 0, 0)));
     assert_eq!(disk.events, ["begin", "read:0", "read:1", "end"]);
+}
+
+#[test]
+fn read_lifecycle_reports_validated_ranges_and_completed_csw() {
+    use iobewi_usb_msc::{ReadCommand, ReadOutcome};
+
+    #[derive(Default)]
+    struct Lifecycle(Vec<Result<ReadCommand, ReadOutcome>>);
+
+    impl ReadPolicy for Lifecycle {
+        fn read_started(&mut self, command: ReadCommand) {
+            self.0.push(Ok(command));
+        }
+
+        fn read_finished(&mut self, outcome: ReadOutcome) {
+            self.0.push(Err(outcome));
+        }
+
+        fn unavailable(&mut self, _: ReadStatus, _: Duration) -> ReadAction {
+            ReadAction::ZeroFill
+        }
+    }
+
+    let mut disk = Disk {
+        last: 10,
+        ..Default::default()
+    };
+    let mut policy = Lifecycle::default();
+    let traffic = finished(
+        vec![
+            read(1, 1024, 2, 2),
+            read(2, 512, 11, 1),
+            command(3, 0, 0),
+            read(4, 0, 4, 0),
+        ],
+        &mut disk,
+        &mut policy,
+    );
+    assert_eq!(
+        policy.0,
+        [
+            Ok(ReadCommand { lba: 2, blocks: 2 }),
+            Err(ReadOutcome::Completed),
+            Ok(ReadCommand { lba: 4, blocks: 0 }),
+            Err(ReadOutcome::Completed),
+        ]
+    );
+    assert!(traffic.borrow().output.contains(&csw(1, 0, 0)));
+    assert!(traffic.borrow().output.contains(&csw(4, 0, 0)));
 }
