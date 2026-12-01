@@ -17,6 +17,11 @@ use embassy_usb::{
 };
 use iobewi_block::{ReadOnlyBlockDevice, ReadStatus, SECTOR_SIZE};
 
+#[cfg(feature = "usb-debug")]
+mod read_trace;
+#[cfg(feature = "usb-debug")]
+pub use read_trace::{READ_TRACE_CAPACITY, ReadTrace, ReadTraceEntry, ReadTraceOutcome};
+
 const USB_CLASS_MASS_STORAGE: u8 = 0x08;
 const MSC_SUBCLASS_SCSI_TRANSPARENT: u8 = 0x06;
 const MSC_PROTOCOL_BULK_ONLY: u8 = 0x50;
@@ -301,6 +306,8 @@ pub struct MscClass<'d, D: Driver<'d>> {
     stats: ReadStats,
     identity: InquiryIdentity,
     resets: &'d Resets,
+    #[cfg(feature = "usb-debug")]
+    read_trace: Option<&'d ReadTrace>,
 }
 
 impl<'d, D: Driver<'d>> MscClass<'d, D> {
@@ -342,7 +349,15 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
             stats: ReadStats::new(),
             identity,
             resets,
+            #[cfg(feature = "usb-debug")]
+            read_trace: None,
         }
+    }
+
+    /// Attach an optional RAM-only READ(10) capture before running the class.
+    #[cfg(feature = "usb-debug")]
+    pub fn set_read_trace(&mut self, trace: &'d ReadTrace) {
+        self.read_trace = Some(trace);
     }
 
     /// Number of USB bus resets seen by this class's handler. A command in flight is abandoned
@@ -472,7 +487,12 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
                         cbw.command[4],
                         cbw.command[5],
                     ]);
-                    let blocks = u16::from_be_bytes([cbw.command[7], cbw.command[8]]) as u32;
+                    let block_count = u16::from_be_bytes([cbw.command[7], cbw.command[8]]);
+                    let blocks = u32::from(block_count);
+                    #[cfg(feature = "usb-debug")]
+                    let mut trace = self
+                        .read_trace
+                        .and_then(|trace| trace.begin(cbw.tag, lba, block_count, Instant::now()));
 
                     if self.stats.record(lba, blocks) {
                         self.stats.log("progress");
@@ -480,7 +500,12 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
 
                     if lba >= total_sectors || blocks > total_sectors - lba {
                         sense = (SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
-                        status = 1;
+                        self.send_csw(cbw.tag, residue, 1).await?;
+                        #[cfg(feature = "usb-debug")]
+                        if let Some(trace) = &mut trace {
+                            trace.outcome = ReadTraceOutcome::Rejected;
+                        }
+                        continue;
                     } else {
                         let resets = self.resets;
                         let before = resets.snapshot();
@@ -555,6 +580,10 @@ impl<'d, D: Driver<'d>> MscClass<'d, D> {
                             Either::Second(result) => result?,
                         }
                         guard.outcome = ReadOutcome::Completed;
+                        #[cfg(feature = "usb-debug")]
+                        if let Some(trace) = &mut trace {
+                            trace.outcome = ReadTraceOutcome::Completed;
+                        }
                         continue;
                     }
                 }

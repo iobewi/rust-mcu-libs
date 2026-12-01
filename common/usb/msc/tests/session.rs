@@ -805,8 +805,8 @@ fn real_msc_future_releases_read_on_cancellation() {
     use iobewi_usb_msc::{ReadCommand, ReadOutcome};
 
     let shared = Rc::new(RefCell::new(Traffic {
-        input: VecDeque::from([Ok(read(1, 512, 0, 1))]),
-        suspend_write_at: Some(0),
+        input: VecDeque::from([Ok(read(8, 512, 1000, 1)), Ok(read(1, 512, 0, 1))]),
+        suspend_write_at: Some(1),
         ..Default::default()
     }));
     let mut state = State::new();
@@ -814,6 +814,8 @@ fn real_msc_future_releases_read_on_cancellation() {
     let mut bos = [0; 256];
     let mut msos = [0; 256];
     let mut control = [0; 64];
+    #[cfg(feature = "usb-debug")]
+    let trace = iobewi_usb_msc::ReadTrace::new();
     let mut builder = Builder::new(
         FakeDriver(shared.clone()),
         Config::new(0x1234, 0x5678),
@@ -823,6 +825,8 @@ fn real_msc_future_releases_read_on_cancellation() {
         &mut control,
     );
     let mut class = MscClass::new(&mut builder, &mut state, ID);
+    #[cfg(feature = "usb-debug")]
+    class.set_read_trace(&trace);
     let _usb = builder.build();
     let mut disk = Disk::default();
     let mut policy = LifecyclePolicy::default();
@@ -832,7 +836,21 @@ fn real_msc_future_releases_read_on_cancellation() {
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
         assert_eq!(*events.borrow(), [Ok(ReadCommand { lba: 0, blocks: 1 })]);
-        assert!(shared.borrow().output.is_empty());
+        assert_eq!(shared.borrow().output, vec![csw(8, 512, 1)]);
+        #[cfg(feature = "usb-debug")]
+        {
+            assert_eq!(trace.freeze(), 0);
+            let rejected = trace.pop().unwrap();
+            assert_eq!((rejected.tag, rejected.lba, rejected.blocks), (8, 1000, 1));
+            assert_eq!(
+                rejected.end.unwrap().1,
+                iobewi_usb_msc::ReadTraceOutcome::Rejected
+            );
+            let entry = trace.pop().unwrap();
+            assert_eq!((entry.tag, entry.lba, entry.blocks), (1, 0, 1));
+            assert_eq!(entry.end, None);
+            assert_eq!(trace.pop(), None);
+        }
     }
     assert_eq!(
         *events.borrow(),

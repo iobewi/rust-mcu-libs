@@ -82,6 +82,28 @@ supported capacity boundary; fake-driver consumer dialogues exercise actual endp
 traffic and session callbacks. Supported-target compilation and physical USB-host evidence are required for
 complete qualification.
 
+## READ(10) debug capture
+
+With the optional `usb-debug` feature, attach a separately owned `ReadTrace` via
+`MscClass::set_read_trace` before running the class. The recorder keeps the
+first 12 READ(10) commands after attachment or after a two-second gap once
+rearmed. It saves the tag, LBA, block count and receipt time before range
+validation. It records completion (data and CSW sent), rejection (failure
+CSW sent) or abort, with a terminal timestamp. The transport emits no UART
+logs for these records on its own.
+
+Run an observer alongside the class, following this sequence:
+
+1. Await `trace.wait_started()`, then wait for the desired observation window.
+2. Call `trace.freeze()` and retain its omitted-command count.
+3. Call `trace.pop()` until empty and report the records outside the MSC
+   task. An entry with `end == None` had no terminal event at freeze time.
+4. Call `trace.rearm()` to allow a later capture without overwriting the first
+   records of the frozen window.
+
+The observer must be able to run even when the MSC future is pending. Attaching
+one trace to one class and using one observer requires fixed RAM, no heap.
+
 ## Reset during READ(10)
 
 The class handler tracks bus resets and valid MSC Bulk-Only Reset requests
