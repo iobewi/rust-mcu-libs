@@ -19,6 +19,12 @@ framing cannot prove audible decoding. Corruption can cause loss of frames.
 network readiness. Call `reset` on known transport discontinuities; old partial
 data must not cross streams. Format changes can discard the preceding frame.
 
+`Framer::push_with_events` reports a discontinuity when a previously synchronized
+boundary is rejected. It reports the gap before any subsequently confirmed
+frame, including when both occur during one call. Initial searching and
+`reset` emit no event. The shortest supported frame is 24 bytes (MPEG-2,
+8 kbit/s, 24 kHz, no padding).
+
 `main_data_begin == 0` indicates no backward bit-reservoir reference, not a
 guarantee of seamless audio. The consumer decides how to handle gaps.
 
