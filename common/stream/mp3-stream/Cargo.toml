@@ -1,0 +1,11 @@
+[package]
+name = "iobewi-mp3-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+iobewi-mp3-framer = { path = "../mp3-framer" }
+iobewi-rolling-stream = { path = "../rolling" }

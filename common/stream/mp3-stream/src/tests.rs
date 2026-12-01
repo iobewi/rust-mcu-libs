@@ -1,0 +1,302 @@
+extern crate std;
+
+use super::*;
+use ReadStatus::{Expired, Pending, Ready};
+use std::vec::Vec;
+
+const CBR: [u8; 4] = [0xff, 0xfb, 0x94, 0]; // MPEG-1, 128 kbit/s, 48 kHz
+const VBR: [u8; 4] = [0xff, 0xfb, 0xb4, 0]; // MPEG-1, 192 kbit/s, 48 kHz
+const LONG: [u8; 4] = [0xff, 0xfb, 0xd4, 0]; // MPEG-1, 256 kbit/s, 48 kHz
+const SHORT: [u8; 4] = [0xff, 0xf3, 0x14, 0]; // MPEG-2, 8 kbit/s, 24 kHz
+
+fn frame<const L: usize>(header: [u8; 4], tag: u8, reservoir: u16) -> [u8; L] {
+    let mut bytes = [tag; L];
+    bytes[..4].copy_from_slice(&header);
+    if header[1] & 0x18 == 0x18 {
+        bytes[4] = (reservoir >> 1) as u8;
+        bytes[5] = ((reservoir & 1) << 7) as u8;
+    } else {
+        bytes[4] = reservoir as u8;
+    }
+    bytes
+}
+
+#[test]
+fn origin_prefers_independent_complete_frames_and_respects_startup_minimum() {
+    let mut stream = Mp3Stream::<1536, { index_capacity(1536) }>::new();
+    let policy = OriginPolicy::new(960, 500);
+    assert_eq!(stream.select_origin(policy), None);
+    assert_eq!(stream.push(&frame::<384>(CBR, 1, 0)).accepted, 0);
+    assert_eq!(stream.select_origin(policy), None);
+    assert_eq!(stream.push(&frame::<576>(VBR, 2, 511)).accepted, 1);
+    assert_eq!(stream.select_origin(policy), None);
+    assert_eq!(stream.push(&frame::<384>(CBR, 3, 0)).accepted, 1);
+    assert_eq!(stream.push(&CBR).accepted, 1);
+
+    let frames: Vec<_> = stream.frames().collect();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        frames[1],
+        FrameDescriptor {
+            position: 384,
+            length: 576,
+            main_data_begin: 511,
+        }
+    );
+    assert_eq!(
+        stream.select_origin(policy.with_fallback(0)),
+        Some(frames[0])
+    );
+    assert_eq!(
+        stream.select_origin(OriginPolicy::new(864, 384)),
+        Some(frames[0])
+    );
+    assert_eq!(
+        stream.select_origin(OriginPolicy::new(384, 384)),
+        Some(frames[2])
+    );
+    assert_eq!(
+        stream.select_origin(OriginPolicy::new(384, 385)),
+        Some(frames[0])
+    );
+}
+
+#[test]
+fn dependent_fallback_requires_opt_in_and_respects_inclusive_distance() {
+    let mut stream = Mp3Stream::<1024, { index_capacity(1024) }>::new();
+    stream.push(&frame::<384>(CBR, 1, 13));
+    stream.push(&frame::<384>(CBR, 2, 27));
+    stream.push(&CBR);
+    let policy = OriginPolicy::new(400, 384);
+    assert_eq!(stream.select_origin(policy), None);
+    assert_eq!(stream.select_origin(policy.with_fallback(15)), None);
+    let fallback = stream.select_origin(policy.with_fallback(16)).unwrap();
+    assert_eq!((fallback.position, fallback.main_data_begin), (384, 27));
+    assert_eq!(
+        stream.select_origin(OriginPolicy::new(400, 385).with_fallback(16)),
+        None
+    );
+}
+
+#[test]
+fn variable_frames_expire_on_partial_overwrite_and_survive_repeated_wraps() {
+    const CAPACITY: usize = 1000;
+    let mut stream = Mp3Stream::<CAPACITY, { index_capacity(CAPACITY) }>::new();
+    let mut accepted_data = Vec::new();
+    let mut reference = Vec::new();
+    let mut previous: Option<Vec<u8>> = None;
+    for tag in 1..=16 {
+        let next = if tag % 2 == 0 {
+            frame::<576>(VBR, tag, 0).to_vec()
+        } else {
+            frame::<384>(CBR, tag, 0).to_vec()
+        };
+        let report = stream.push(&next);
+        if let Some(bytes) = previous.replace(next) {
+            assert_eq!(report.accepted, 1);
+            reference.push(FrameDescriptor {
+                position: accepted_data.len() as u64,
+                length: bytes.len() as u16,
+                main_data_begin: 0,
+            });
+            accepted_data.extend(bytes);
+        }
+
+        assert_eq!(stream.written(), accepted_data.len() as u64);
+        let oldest = accepted_data.len().saturating_sub(CAPACITY);
+        let expected: Vec<_> = reference
+            .iter()
+            .filter(|f| f.position >= oldest as u64)
+            .copied()
+            .collect();
+        assert_eq!(stream.frames().collect::<Vec<_>>(), expected);
+        for descriptor in expected {
+            let start = descriptor.position as usize;
+            let mut out = [0; 576];
+            let output = &mut out[..usize::from(descriptor.length)];
+            let end = start + output.len();
+            assert_eq!(stream.read_at(descriptor.position, output), Ready);
+            assert_eq!(output, &accepted_data[start..end]);
+        }
+        if oldest > 0 {
+            assert_eq!(
+                stream.select_origin(OriginPolicy::new(u64::MAX, 1)),
+                stream.frames().next()
+            );
+            let mut out = [0xff];
+            assert_eq!(stream.read_at(oldest as u64 - 1, &mut out), Expired);
+            assert_eq!(out, [0]);
+        }
+    }
+}
+
+#[test]
+fn full_index_evicts_before_inserting_and_supports_a_64_kib_target() {
+    const CAPACITY: usize = 96 * 1024;
+    const INDEX: usize = index_capacity(CAPACITY);
+    assert_eq!(INDEX, 4096);
+    assert_eq!(core::mem::size_of::<[FrameEntry; INDEX]>(), 16 * 1024);
+    let mut stream = Mp3Stream::<CAPACITY, INDEX>::new();
+    let smallest = frame::<MIN_FRAME_LEN>(SHORT, 1, 0);
+    for _ in 0..INDEX {
+        stream.push(&smallest);
+    }
+    stream.push(&smallest);
+    assert_eq!(stream.frames().count(), INDEX);
+    assert_eq!(stream.frames().next().unwrap().position, 0);
+    assert_eq!(stream.push(&SHORT).accepted, 1);
+    assert_eq!(stream.frames().count(), INDEX);
+    assert_eq!(
+        stream.frames().next().unwrap().position,
+        MIN_FRAME_LEN as u64
+    );
+    let lead = 64 * 1024;
+    let target = stream.written() - lead;
+    let expected = target / MIN_FRAME_LEN as u64 * MIN_FRAME_LEN as u64;
+    assert_eq!(
+        stream
+            .select_origin(OriginPolicy::new(lead, lead))
+            .unwrap()
+            .position,
+        expected
+    );
+}
+
+#[test]
+fn consumers_keep_independent_mappings_and_can_resynchronize_explicitly() {
+    let mut stream = Mp3Stream::<1000, { index_capacity(1000) }>::new();
+    for tag in 1..=3 {
+        stream.push(&frame::<384>(CBR, tag, 0));
+    }
+    let mut slow = stream.open_consumer(OriginPolicy::new(768, 384)).unwrap();
+    let fast = stream.open_consumer(OriginPolicy::new(384, 384)).unwrap();
+    assert_eq!((slow.origin().position, fast.origin().position), (0, 384));
+
+    let mut out = [0; 8];
+    assert_eq!(stream.read(&slow, 394, &mut out), Ready);
+    assert_eq!(out, [2; 8]);
+    assert_eq!(stream.read(&slow, 394, &mut out), Ready);
+    assert_eq!(out, [2; 8]);
+    assert_eq!(stream.read(&fast, 384, &mut out), Pending);
+    assert_eq!(stream.read(&fast, u64::MAX, &mut out), Pending);
+    assert_eq!(out, [0; 8]);
+
+    stream.push(&frame::<384>(CBR, 4, 0));
+    assert_eq!(stream.read(&slow, 0, &mut out), Expired);
+    assert_eq!(stream.read(&slow, 394, &mut out), Ready);
+    assert_eq!(out, [2; 8]);
+    assert_eq!(stream.read(&fast, 10, &mut out), Ready);
+    assert!(!stream.resynchronize(&mut slow, OriginPolicy::new(384, 1001)));
+    assert_eq!(slow.origin().position, 0);
+    assert!(stream.resynchronize(&mut slow, OriginPolicy::new(384, 384)));
+    assert_eq!(slow.origin().position, 768);
+    assert_eq!(fast.origin().position, 384);
+    {
+        let temporary = stream.open_consumer(OriginPolicy::new(384, 384)).unwrap();
+        assert_eq!(stream.read(&temporary, 10, &mut out), Ready);
+        assert_eq!(out, [3; 8]);
+    }
+    assert_eq!(stream.push(&CBR).accepted, 1);
+    assert_eq!(stream.written(), 1536);
+}
+
+#[test]
+fn gap_is_processed_before_reacquired_frame_in_one_push() {
+    let mut stream = Mp3Stream::<1536, { index_capacity(1536) }>::new();
+    stream.push(&frame::<384>(CBR, 1, 0));
+    stream.push(&CBR);
+    let policy = OriginPolicy::new(384, 384);
+    let mut reader = stream.open_consumer(policy).unwrap();
+    let broken = frame::<384>(CBR, 2, 0);
+    let recovered = frame::<384>(CBR, 3, 0);
+    let input = [&broken[4..], &[0; 8], recovered.as_slice(), &CBR].concat();
+    assert_eq!(
+        stream.push(&input),
+        PushReport {
+            accepted: 1,
+            rejected: 0
+        }
+    );
+    assert_eq!(stream.written(), 768);
+    assert_eq!(stream.frames().count(), 1);
+    assert_eq!(stream.frames().next().unwrap().position, 384);
+
+    let mut out = [0xff; 8];
+    assert_eq!(stream.read(&reader, 394, &mut out), Expired);
+    assert_eq!(stream.read_at(380, &mut out), Expired);
+    assert_eq!(out, [0; 8]);
+    assert!(stream.resynchronize(&mut reader, policy));
+    assert_eq!(stream.read(&reader, 10, &mut out), Ready);
+    assert_eq!(out, [3; 8]);
+}
+
+#[test]
+fn gap_expires_readers_before_reacquisition_across_pushes() {
+    let mut stream = Mp3Stream::<1536, { index_capacity(1536) }>::new();
+    stream.push(&frame::<384>(CBR, 1, 0));
+    stream.push(&CBR);
+    let policy = OriginPolicy::new(384, 384);
+    let mut reader = stream.open_consumer(policy).unwrap();
+    let broken = frame::<384>(CBR, 2, 0);
+    let recovered = frame::<384>(CBR, 3, 7);
+    assert_eq!(stream.push(&broken[4..]).accepted, 0);
+    assert_eq!(stream.read(&reader, 0, &mut [0; 4]), Ready);
+    assert_eq!(stream.push(&[0; 8]).accepted, 0);
+    assert_eq!(stream.read(&reader, 0, &mut []), Expired);
+    assert_eq!(stream.frames().count(), 0);
+    assert!(!stream.resynchronize(&mut reader, policy));
+    assert_eq!(stream.push(&recovered[..3]).accepted, 0);
+    assert_eq!(stream.push(&recovered[3..]).accepted, 0);
+    assert_eq!(stream.push(&CBR).accepted, 1);
+    assert_eq!(stream.select_origin(policy), None);
+    assert!(stream.resynchronize(&mut reader, policy.with_fallback(0)));
+    assert_eq!(
+        (reader.origin().position, reader.origin().main_data_begin),
+        (384, 7)
+    );
+}
+
+#[test]
+fn explicit_discontinuity_discards_partial_input() {
+    let mut stream = Mp3Stream::<1024, { index_capacity(1024) }>::new();
+    let old = frame::<384>(CBR, 1, 0);
+    let fresh = frame::<384>(CBR, 2, 0);
+    stream.push(&old);
+    stream.push(&old[..50]);
+    let reader = stream.open_consumer(OriginPolicy::new(384, 384)).unwrap();
+    stream.discontinuity();
+    assert_eq!(stream.written(), 384);
+    assert_eq!(stream.read(&reader, 0, &mut [0; 1]), Expired);
+    assert_eq!(stream.push(&old[50..]).accepted, 0);
+    assert_eq!(stream.push(&fresh).accepted, 0);
+    assert_eq!(stream.push(&CBR).accepted, 1);
+    assert_eq!(stream.frames().count(), 1);
+    let mut out = [0; 384];
+    assert_eq!(stream.read_at(384, &mut out), Ready);
+    assert_eq!(out, fresh);
+}
+
+#[test]
+fn oversized_frame_commits_neither_bytes_nor_descriptor() {
+    let mut stream = Mp3Stream::<600, { index_capacity(600) }>::new();
+    stream.push(&frame::<384>(CBR, 1, 0));
+    stream.push(&frame::<768>(LONG, 2, 0));
+    let reader = stream.open_consumer(OriginPolicy::new(384, 384)).unwrap();
+    let next = frame::<384>(CBR, 3, 0);
+    assert_eq!(
+        stream.push(&next),
+        PushReport {
+            accepted: 0,
+            rejected: 1
+        }
+    );
+    assert_eq!(stream.written(), 384);
+    assert_eq!(stream.frames().count(), 0);
+    assert_eq!(stream.read(&reader, 10, &mut [0; 1]), Expired);
+    let mut out = [0xff; 384];
+    assert_eq!(stream.read_at(384, &mut out), Pending);
+    assert_eq!(out, [0; 384]);
+    assert_eq!(stream.push(&CBR).accepted, 1);
+    assert_eq!(stream.read_at(384, &mut out), Ready);
+    assert_eq!(out, next);
+}

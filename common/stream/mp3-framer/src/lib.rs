@@ -1,6 +1,8 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
+/// Minimum frame length for supported non-free-format Layer III streams.
+pub const MIN_FRAME_LEN: usize = 24;
 /// Maximum frame length for supported non-free-format Layer III streams.
 pub const MAX_FRAME_LEN: usize = 1441;
 const BUFFER_LEN: usize = MAX_FRAME_LEN + 4;
@@ -22,6 +24,13 @@ pub struct FrameInfo {
     pub channels: u8,
     pub has_crc: bool,
     pub main_data_begin: u16,
+}
+
+/// A confirmed frame or the loss of continuity after a previously emitted frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramerEvent<'a> {
+    Frame(&'a [u8], FrameInfo),
+    Discontinuity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +155,19 @@ impl Framer {
 
     /// Feed any chunk. The callback borrows a complete frame until it returns.
     /// One next-header lookahead is required, including after synchronization.
-    pub fn push(&mut self, mut input: &[u8], mut emit: impl FnMut(&[u8], FrameInfo)) {
+    pub fn push(&mut self, input: &[u8], mut emit: impl FnMut(&[u8], FrameInfo)) {
+        self.push_with_events(input, |event| {
+            if let FramerEvent::Frame(bytes, info) = event {
+                emit(bytes, info);
+            }
+        });
+    }
+
+    /// Feed a chunk, reporting loss of synchronization before any reacquired frame.
+    ///
+    /// Emits one discontinuity when a previously synchronized boundary is rejected.
+    /// Initial searching and external resets do not emit events.
+    pub fn push_with_events(&mut self, mut input: &[u8], mut emit: impl FnMut(FramerEvent<'_>)) {
         while !input.is_empty() {
             let count = input.len().min(BUFFER_LEN - self.len);
             self.buffer[self.len..self.len + count].copy_from_slice(&input[..count]);
@@ -156,11 +177,18 @@ impl Framer {
         }
     }
 
-    fn process(&mut self, emit: &mut impl FnMut(&[u8], FrameInfo)) {
+    fn lose_sync(&mut self, emit: &mut impl FnMut(FramerEvent<'_>)) {
+        if self.synchronized {
+            self.synchronized = false;
+            emit(FramerEvent::Discontinuity);
+        }
+    }
+
+    fn process(&mut self, emit: &mut impl FnMut(FramerEvent<'_>)) {
         let mut start = 0;
         while self.len - start >= 4 {
             let Some(header) = Header::parse(&self.buffer[start..self.len]) else {
-                self.synchronized = false;
+                self.lose_sync(emit);
                 start += 1;
                 continue;
             };
@@ -171,13 +199,13 @@ impl Framer {
             if !Header::parse(&self.buffer[end..self.len])
                 .is_some_and(|next| header.compatible(next))
             {
-                self.synchronized = false;
+                self.lose_sync(emit);
                 start += 1;
                 continue;
             }
             self.synchronized = true;
             let frame = &self.buffer[start..end];
-            emit(frame, header.info(frame));
+            emit(FramerEvent::Frame(frame, header.info(frame)));
             start = end;
         }
         self.buffer.copy_within(start..self.len, 0);
@@ -359,6 +387,7 @@ mod tests {
         ];
         let mut checked = 0;
         let mut rejected = 0;
+        let mut shortest = usize::MAX;
         for (tag, version, samples, frequencies, rates, sides) in versions {
             for (i, kbps) in rates.into_iter().enumerate() {
                 for (j, hz) in frequencies.into_iter().enumerate() {
@@ -380,6 +409,7 @@ mod tests {
                                     assert_eq!(actual, None, "{bytes:02x?}");
                                     rejected += 1;
                                 } else {
+                                    shortest = shortest.min(length);
                                     assert!(length <= MAX_FRAME_LEN);
                                     assert_eq!(
                                         actual,
@@ -404,6 +434,7 @@ mod tests {
         // All supported indexed combinations fit their mandatory side information.
         // The tightest case is MPEG-2, 8 kbps, 24 kHz: 24 bytes vs 23 required.
         assert_eq!(rejected, 0);
+        assert_eq!(shortest, MIN_FRAME_LEN);
     }
 
     // Independent fixed MPEG-1 Layer III fixtures: 128 kbps, 48 kHz, 384 bytes.
@@ -411,6 +442,33 @@ mod tests {
         let mut data = [tag; 384];
         data[..4].copy_from_slice(&[0xff, 0xfb, 0x94, 0]);
         data
+    }
+
+    #[test]
+    fn reports_one_discontinuity_before_reacquired_frames() {
+        let old = tagged_frame(0x11);
+        let recovered = tagged_frame(0x22);
+        let mut input = [0; 1168];
+        input[4..388].copy_from_slice(&old);
+        input[388..772].copy_from_slice(&old);
+        input[780..1164].copy_from_slice(&recovered);
+        input[1164..].copy_from_slice(&recovered[..4]);
+
+        for chunk_size in [1, 17, input.len()] {
+            let mut observed = [None; 3];
+            let mut count = 0;
+            let mut framer = Framer::new();
+            for chunk in input.chunks(chunk_size) {
+                framer.push_with_events(chunk, |event| {
+                    if let FramerEvent::Frame(bytes, _) = event {
+                        observed[count] = Some(bytes[4]);
+                    }
+                    count += 1;
+                });
+            }
+            assert_eq!(count, 3);
+            assert_eq!(observed, [Some(0x11), None, Some(0x22)]);
+        }
     }
 
     #[test]
