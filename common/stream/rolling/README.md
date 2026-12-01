@@ -3,11 +3,13 @@
 ## Summary
 
 A bounded, allocation-free rolling byte window with absolute producer progress and
-one rebased consumer session. Extracted from USB Radio golden c118e0c.
+independent absolute readers. It also supports one rebased session for producer
+pacing. Extracted from USB Radio golden c118e0c.
 
 ## Responsibilities
 
 - Retain the latest bytes in caller-selected static capacity.
+- Classify and read complete ranges at absolute byte positions.
 - Rebase a new session to configurable retained history.
 - Bound producer lead relative to the highest successful consumer read.
 - Offer prefix insertion or all-or-nothing insertion of caller-defined byte blocks.
@@ -46,9 +48,34 @@ unavailable output. `Session` exposes the origin and highest consumed position.
 
 ## Lifecycle
 
+### Absolute access
+
+Use `try_push_overwrite(input)` for a producer that keeps advancing independently
+of consumers. Each reader owns its absolute position. `range_status(position, len)`
+classifies the complete half-open range, and `read_at(position, out)` uses the
+same classification with `len = out.len()`. Neither method accesses the session.
+
+The retained bytes occupy `[oldest_position(), written())`. Apply these rules in order:
+
+1. An empty range is `Ready` at any position.
+2. A nonempty range starting before `oldest_position()` is `Expired`, including
+   ranges that also request future bytes or whose end overflows.
+3. If the exclusive end exceeds `written()` or cannot be represented as a `u64`,
+   the range is `Pending`.
+4. Otherwise, the entire range is `Ready`.
+
+A range larger than capacity can never become `Ready`. On `Ready`, `read_at`
+copies every requested byte, including across physical wraparound. On `Pending`
+or `Expired`, it zero-fills the whole output. If the producer can write between
+a query and a later read, use the status returned by the read.
+
+### Session pacing
+
 Without a session, the producer advances freely in chunks up to the ring capacity.
-During a session, consumer reads release producer allowance. Ending a session
-resumes unrestricted rolling; the next session starts near the then-current edge.
+During a session, successful relative reads release allowance for `push` and
+`try_push_exact`. Relative reads classify a mixed expired/future range as
+`Pending`. Ending a session resumes unrestricted rolling; the next session
+starts near the then-current edge.
 Product composition decides when to expose a consumer after initial buffering.
 
 ## Validation
@@ -56,13 +83,14 @@ Product composition decides when to expose a consumer after initial buffering.
 `cargo check -p iobewi-rolling-stream` and `cargo test -p iobewi-rolling-stream`.
 Tests cover wrap, backpressure, backward reads, unavailable data, rebase and progress
 beyond the former POC file extent, exact block insertion, rejection without mutation,
-empty/oversized blocks and position exhaustion. Hardware acceptance belongs to the consumer.
+empty/oversized blocks and position exhaustion. Absolute read tests cover range
+precedence, wraparound without aliasing, independent readers and session compatibility.
+Hardware acceptance belongs to the consumer.
 
 ## Known limitations
 
-One active session; no internal locking or notification. Old data expires. Position
-exhaustion at u64::MAX stops production. Reads requesting future data remain Pending;
-applications may choose a separate far-ahead probe policy.
+One active paced session. Old data expires. Position exhaustion at `u64::MAX`
+stops production. Applications may choose a separate far-ahead probe policy.
 
 ## Migration provenance
 
@@ -74,9 +102,28 @@ Historical tests and behavior are retained; upstream Embassy and HAL types remai
 
 Storage is an inline `[u8; N]` plus fixed-size counters/configuration/session state
 (`core::mem::size_of::<RollingStream<N>>()` gives the exact target size).
-No heap, internal mutex or timer is used.
+The crate is `no_std` and uses no heap, internal mutex or timer. Absolute access
+adds no per-reader state. `range_status` takes constant time, and `read_at` takes
+time linear in the output length with constant additional memory. A successful
+read copies at most `N` bytes in at most two segments. An unavailable read
+zero-fills the caller's output even when its size exceeds `N`.
 
 ## Example
+
+```rust
+use iobewi_rolling_stream::{ReadStatus, RollingStream};
+let mut stream = RollingStream::<8>::new(0, 0);
+assert!(stream.try_push_overwrite(b"abcdefgh"));
+assert!(stream.try_push_overwrite(b"ij"));
+
+let mut out = [0; 4];
+assert_eq!(stream.range_status(6, out.len()), ReadStatus::Ready);
+assert_eq!(stream.read_at(6, &mut out), ReadStatus::Ready);
+assert_eq!(&out, b"ghij");
+assert_eq!(stream.session(), None);
+```
+
+For session-based pacing:
 
 ```rust
 use iobewi_rolling_stream::{ReadStatus, RollingStream};

@@ -16,7 +16,7 @@ pub struct Session {
     pub read_end: u64,
 }
 
-/// A single-producer, single-session rolling byte window.
+/// A single-producer rolling byte window with absolute reads and optional session pacing.
 /// Synchronization, scheduling and application policy belong to the caller.
 pub struct RollingStream<const N: usize> {
     data: [u8; N],
@@ -119,6 +119,40 @@ impl<const N: usize> RollingStream<N> {
         true
     }
 
+    /// Classify the complete half-open range starting at `position` with `len` bytes.
+    ///
+    /// Empty ranges are always [`ReadStatus::Ready`]. A nonempty range starting
+    /// before [`Self::oldest_position`] is [`ReadStatus::Expired`], even if its end
+    /// is in the future or overflows. Otherwise an end beyond [`Self::written`] or
+    /// an overflowing end is [`ReadStatus::Pending`]. All other ranges are ready.
+    /// This query takes constant time and does not consult the session.
+    pub fn range_status(&self, position: u64, len: usize) -> ReadStatus {
+        if len == 0 {
+            return ReadStatus::Ready;
+        }
+        if position < self.oldest_position() {
+            return ReadStatus::Expired;
+        }
+        match position.checked_add(len as u64) {
+            Some(end) if end <= self.written => ReadStatus::Ready,
+            _ => ReadStatus::Pending,
+        }
+    }
+
+    /// Read bytes at an absolute position without updating any consumer state.
+    ///
+    /// Uses [`Self::range_status`] for the complete output range. Copies all bytes
+    /// on [`ReadStatus::Ready`] and zero-fills the entire output otherwise.
+    pub fn read_at(&self, position: u64, out: &mut [u8]) -> ReadStatus {
+        let status = self.range_status(position, out.len());
+        if status == ReadStatus::Ready {
+            self.copy_out(position, out);
+        } else {
+            out.fill(0);
+        }
+        status
+    }
+
     /// Relative session read. Unavailable reads fill output with zeroes and do not
     /// advance backpressure. Far-ahead probe policy is deliberately left to callers.
     pub fn read(&mut self, offset: u64, out: &mut [u8]) -> ReadStatus {
@@ -138,14 +172,19 @@ impl<const N: usize> RollingStream<N> {
         if start < self.oldest_position() {
             return ReadStatus::Expired;
         }
-        let pos = (start % N as u64) as usize;
+        self.copy_out(start, out);
+        session.read_end = session.read_end.max(end);
+        self.session = Some(session);
+        ReadStatus::Ready
+    }
+
+    // Caller has checked that the whole range is retained or empty.
+    fn copy_out(&self, position: u64, out: &mut [u8]) {
+        let pos = (position % N as u64) as usize;
         let first = out.len().min(N - pos);
         out[..first].copy_from_slice(&self.data[pos..pos + first]);
         let remaining = out.len() - first;
         out[first..].copy_from_slice(&self.data[..remaining]);
-        session.read_end = session.read_end.max(end);
-        self.session = Some(session);
-        ReadStatus::Ready
     }
 }
 
@@ -337,6 +376,121 @@ mod tests {
         assert!(s.try_push_overwrite(b""));
         assert!(!s.try_push_overwrite(b"c"));
         assert_eq!((s.data, s.written(), s.session()), full);
+    }
+
+    #[test]
+    fn absolute_ranges_apply_whole_range_precedence() {
+        use ReadStatus::{Expired, Pending, Ready};
+
+        let mut s = RollingStream::<8>::new(4, 6);
+        assert_eq!(s.range_status(0, 1), Pending);
+        assert_eq!(s.read_at(0, &mut []), Ready);
+        assert!(s.try_push_overwrite(b"abcdefgh"));
+        assert!(s.try_push_overwrite(b"ijkl"));
+        assert_eq!((s.oldest_position(), s.written()), (4, 12));
+
+        // Empty ranges are ready before, inside and after the retained window.
+        for position in [0, 4, 12, 13, u64::MAX] {
+            assert_eq!(s.range_status(position, 0), Ready);
+            assert_eq!(s.read_at(position, &mut []), Ready);
+        }
+
+        assert_eq!(s.range_status(4, 8), Ready);
+        assert_eq!(s.range_status(11, 1), Ready);
+        for (position, len, status) in [
+            (2, 1, Expired),  // Entirely expired.
+            (3, 2, Expired),  // Expired prefix and retained suffix.
+            (3, 10, Expired), // Expired prefix and future suffix.
+            (4, 9, Pending),  // Starts at oldest; larger than capacity.
+            (11, 2, Pending), // Retained prefix and future suffix.
+            (12, 1, Pending), // Starts at the write position.
+            (13, 1, Pending), // Entirely in the future.
+        ] {
+            let mut out = [0xff; 10];
+            assert_eq!(s.range_status(position, len), status);
+            assert_eq!(s.read_at(position, &mut out[..len]), status);
+            assert_eq!(&out[..len], &[0; 10][..len]);
+            assert!(out[len..].iter().all(|&byte| byte == 0xff));
+        }
+        assert_eq!(s.session(), None);
+    }
+
+    #[test]
+    fn absolute_read_wraps_without_aliasing_expired_bytes() {
+        let mut s = RollingStream::<7>::new(0, 0);
+        assert!(s.try_push_overwrite(b"abcde"));
+        assert!(s.try_push_overwrite(b"fghijkl"));
+
+        let mut full = [0; 7];
+        assert_eq!(s.read_at(5, &mut full), ReadStatus::Ready);
+        assert_eq!(&full, b"fghijkl");
+        let mut out = [0; 4];
+        assert_eq!(s.read_at(6, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"ghij");
+        assert_eq!(s.read_at(0, &mut out), ReadStatus::Expired);
+        assert_eq!(out, [0; 4]);
+        assert_eq!(s.read_at(7, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"hijk");
+    }
+
+    #[test]
+    fn independent_absolute_readers_leave_legacy_pacing_untouched() {
+        let mut s = RollingStream::<8>::new(4, 4);
+        assert!(s.try_push_overwrite(b"abcdefgh"));
+        let session = s.begin_session();
+        let (mut first, mut second) = ([0; 2], [0; 2]);
+
+        {
+            let window = &s;
+            assert_eq!(window.read_at(4, &mut first), ReadStatus::Ready);
+            assert_eq!(&first, b"ef");
+            assert_eq!(window.read_at(7, &mut second), ReadStatus::Pending);
+            assert_eq!(second, [0; 2]);
+        }
+        assert_eq!(s.session(), Some(session));
+        assert_eq!(s.writable(), 0);
+        assert!(s.try_push_overwrite(b"ijkl"));
+        assert_eq!(s.read_at(7, &mut second), ReadStatus::Ready);
+        assert_eq!(&second, b"hi");
+        assert_eq!(s.read_at(6, &mut first), ReadStatus::Ready);
+        assert_eq!(&first, b"gh");
+
+        assert!(s.try_push_overwrite(b"mn"));
+        assert_eq!(s.read_at(4, &mut first), ReadStatus::Expired);
+        assert_eq!(first, [0; 2]);
+        assert_eq!(s.read_at(9, &mut second), ReadStatus::Ready);
+        assert_eq!(&second, b"jk");
+        assert_eq!(s.session(), Some(session));
+        assert_eq!(s.writable(), 0);
+
+        // Legacy mixed ranges retain their original Pending precedence.
+        let mut mixed = [0xff; 11];
+        assert_eq!(
+            s.range_status(session.base, mixed.len()),
+            ReadStatus::Expired
+        );
+        assert_eq!(s.read(0, &mut mixed), ReadStatus::Pending);
+        assert_eq!(mixed, [0; 11]);
+        assert_eq!(s.session(), Some(session));
+    }
+
+    #[test]
+    fn absolute_ranges_handle_the_position_limit_without_wrapping() {
+        let mut s = RollingStream::<8>::new(0, 0);
+        s.written = u64::MAX - 8;
+        assert!(s.try_push_overwrite(b"abcdefgh"));
+        assert_eq!(s.written(), u64::MAX);
+
+        let mut out = [0; 8];
+        assert_eq!(s.read_at(u64::MAX - 8, &mut out), ReadStatus::Ready);
+        assert_eq!(&out, b"abcdefgh");
+        assert_eq!(s.read_at(u64::MAX - 1, &mut out[..1]), ReadStatus::Ready);
+        assert_eq!(out[0], b'h');
+        assert_eq!(s.read_at(u64::MAX - 1, &mut out), ReadStatus::Pending);
+        assert_eq!(out, [0; 8]);
+        assert_eq!(s.range_status(u64::MAX, 1), ReadStatus::Pending);
+        assert_eq!(s.range_status(u64::MAX, 0), ReadStatus::Ready);
+        assert_eq!(s.range_status(u64::MAX - 9, 10), ReadStatus::Expired);
     }
 
     #[test]
