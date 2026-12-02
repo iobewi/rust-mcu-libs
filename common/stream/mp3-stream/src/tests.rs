@@ -435,15 +435,18 @@ fn a_change_of_sample_rate_or_version_keeps_the_history() {
     let (a, a_info) = confirmed::<384>(CBR, 1, 0);
     let (b, b_info) = confirmed::<417>(CBR_44, 2, 0);
     let (c, c_info) = confirmed::<24>(SHORT, 3, 0);
-    for (bytes, info) in [(&a[..], a_info), (&b[..], b_info), (&c[..], c_info)] {
-        assert!(stream.push_frame(bytes, info));
-    }
+    assert!(stream.push_frame(&a, a_info));
+    // A consumer opened on the 48 kHz frame, before the changes.
+    let consumer = stream.open_consumer(OriginPolicy::new(384, 0)).unwrap();
+    assert_eq!(consumer.origin().position, 0);
+    assert!(stream.push_frame(&b, b_info)); // 44.1 kHz
+    assert!(stream.push_frame(&c, c_info)); // MPEG-2, 24 kHz
     let positions: Vec<_> = stream.frames().map(|f| (f.position, f.length)).collect();
     assert_eq!(positions, [(0, 384), (384, 417), (801, 24)]);
-    assert_eq!(bytes_at(&stream, 0, 825), [&a[..], &b[..], &c[..]].concat());
-    // The segment is the same: a consumer opened before the changes still reads.
-    let consumer = stream.open_consumer(OriginPolicy::new(825, 0)).unwrap();
-    assert_eq!(consumer.origin().position, 0);
+    // The same consumer reads the three frames, intact, through the changes.
+    let mut out = [0; 825];
+    assert_eq!(stream.read(&consumer, 0, &mut out), Ready);
+    assert_eq!(out[..], [&a[..], &b[..], &c[..]].concat()[..]);
 }
 
 #[test]
