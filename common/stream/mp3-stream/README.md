@@ -75,9 +75,9 @@ or the `INDEX` entries of the index. Two sizing rules answer different
 questions:
 
 - **No extra expiry from a full index.** If no frame of the stream is shorter
-  than `L` bytes, `INDEX >= floor(N / L)` guarantees that the index is never
-  full while the byte window still has room: no frame expires because of the
-  index, whatever the frame sequence, VBR included. `index_capacity(N) = N / 24`
+  than `L` bytes, `INDEX >= floor(N / L)` guarantees that the index never
+  causes additional frame expiry beyond that required by the byte capacity,
+  whatever the frame sequence, VBR included. `index_capacity(N) = N / 24`
   is this rule for the framer's minimum supported frame of 24 bytes; it is the
   historical sizing and stays valid. For MPEG-1 Layer III at 32, 44.1 or
   48 kHz, no frame is shorter than 96 bytes, so `N / 96` gives the same
@@ -104,7 +104,7 @@ Choose `minimum_available` within that bound.
 The playing time retained follows the number of frames actually retained,
 whichever limit expired the older ones. Each MPEG Layer III frame lasts at
 least 24 ms (1,152 samples at 48 kHz or 576 at 24 kHz). `INDEX` is only an
-upper bound on that count: a full index of 1,024 frames lasts at least 24.6 s,
+upper bound on that count: a full index of 1,024 frames lasts at least 24.576 s,
 but fewer frames may be retained.
 
 Measured with Rust 1.99.1 on `riscv32imc-unknown-none-elf`, including the
