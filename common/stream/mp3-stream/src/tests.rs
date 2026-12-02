@@ -135,7 +135,11 @@ fn full_index_evicts_before_inserting_and_supports_a_64_kib_target() {
     const CAPACITY: usize = 96 * 1024;
     const INDEX: usize = index_capacity(CAPACITY);
     assert_eq!(INDEX, 4096);
-    assert_eq!(core::mem::size_of::<[FrameEntry; INDEX]>(), 16 * 1024);
+    use core::mem::size_of;
+    use iobewi_rolling_stream::RollingBuffer;
+    let table = size_of::<RollingBuffer<CAPACITY, INDEX, u16>>()
+        - size_of::<RollingBuffer<CAPACITY, 0, u16>>();
+    assert_eq!(table, 16 * 1024);
     let mut stream = Mp3Stream::<CAPACITY, INDEX>::new();
     let smallest = frame::<MIN_FRAME_LEN>(SHORT, 1, 0);
     for _ in 0..INDEX {

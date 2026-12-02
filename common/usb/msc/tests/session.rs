@@ -472,25 +472,43 @@ fn unsupported_capacity_fails_before_opening_session() {
 #[test]
 fn rolling_fat_msc_bytes_underrun_recovery_and_new_session() {
     use iobewi_fat16::{Fat16Config, FileSource, VirtualFat16};
-    use iobewi_rolling_stream::{ReadStatus as WindowStatus, RollingStream};
+    use iobewi_rolling_stream::{ReadStatus as WindowStatus, RollingBuffer, Selection};
 
-    struct WindowFile(Rc<RefCell<RollingStream<2048>>>);
+    // The file maps sector zero to a frame chosen near the live edge when the host session
+    // begins; `None` outside a session.
+    struct Shared {
+        buffer: RollingBuffer<2048, 4>,
+        base: Option<u64>,
+    }
+    const HISTORY: Selection<()> = Selection {
+        lag: 512,
+        prefer: |_| false,
+        max_shift: 0,
+    };
+    struct WindowFile(Rc<RefCell<Shared>>);
     impl FileSource for WindowFile {
         fn begin_session(&mut self) {
-            self.0.borrow_mut().begin_session();
+            let mut shared = self.0.borrow_mut();
+            let written = shared.buffer.written();
+            shared.base = Some(shared.buffer.select_origin(&HISTORY).unwrap_or(written));
         }
         fn end_session(&mut self) {
-            self.0.borrow_mut().end_session();
+            self.0.borrow_mut().base = None;
         }
         fn read_file_sector(&mut self, index: u32, out: &mut [u8; SECTOR_SIZE]) -> ReadStatus {
-            match self.0.borrow_mut().read(u64::from(index) * 512, out) {
+            let shared = self.0.borrow();
+            let base = shared.base.expect("read outside a session");
+            match shared.buffer.read_at(base + u64::from(index) * 512, out) {
                 WindowStatus::Ready => ReadStatus::Ready,
                 WindowStatus::Pending => ReadStatus::Pending,
                 WindowStatus::Expired => ReadStatus::Expired,
             }
         }
     }
-    let window = Rc::new(RefCell::new(RollingStream::new(512, 1536)));
+    let window = Rc::new(RefCell::new(Shared {
+        buffer: RollingBuffer::new(()),
+        base: None,
+    }));
     let config = Fat16Config {
         sectors_per_cluster: 1,
         file_cluster_count: 4085,
@@ -502,7 +520,7 @@ fn rolling_fat_msc_bytes_underrun_recovery_and_new_session() {
     let data_lba = config.geometry().unwrap().data_start_lba;
     let mut volume = VirtualFat16::new(WindowFile(window.clone()), config).unwrap();
     let mut policy = Policy::default(); // unavailable sectors are zero-filled here
-    assert_eq!(window.borrow_mut().push(&[0x5a; 512]), 512);
+    assert_eq!(window.borrow_mut().buffer.publish(&[0x5a; 512], ()), Ok(0));
     let (result, traffic) = run(
         vec![
             Ok(read(1, 512, data_lba, 1)),
@@ -520,10 +538,13 @@ fn rolling_fat_msc_bytes_underrun_recovery_and_new_session() {
     assert_eq!(traffic.borrow().output, expected);
     assert_eq!(policy.seen.len(), 1);
     assert_eq!(policy.seen[0].0, ReadStatus::Pending);
-    assert!(window.borrow().session().is_none());
+    assert!(window.borrow().base.is_none());
 
     // Producer continues while disconnected; wrapped old bytes must not be replayed.
-    assert_eq!(window.borrow_mut().push(&[0xa5; 2048]), 2048);
+    for position in [512, 1024, 1536, 2048] {
+        let published = window.borrow_mut().buffer.publish(&[0xa5; 512], ());
+        assert_eq!(published, Ok(position));
+    }
     let (result, traffic) = run(
         vec![
             Ok(read(3, 512, data_lba, 1)),
@@ -536,8 +557,9 @@ fn rolling_fat_msc_bytes_underrun_recovery_and_new_session() {
     let mut expected = vec![vec![0xa5; 64]; 8];
     expected.push(csw(3, 0, 0));
     assert_eq!(traffic.borrow().output, expected);
-    assert!(window.borrow().session().is_none());
-    assert_eq!(window.borrow().written(), 2560);
+    assert!(window.borrow().base.is_none());
+    assert_eq!(window.borrow().buffer.written(), 2560);
+    assert_eq!(window.borrow().buffer.oldest(), 512);
 }
 
 /// A policy can bound the wait of a whole READ(10) command: the class announces each command,

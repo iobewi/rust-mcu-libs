@@ -1,7 +1,8 @@
 #![no_std]
+#![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
-/// Availability of a requested byte range in the retained window.
+/// Availability of a requested absolute byte range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadStatus {
     Ready,
@@ -9,140 +10,135 @@ pub enum ReadStatus {
     Expired,
 }
 
-/// Consumer origin and highest successfully consumed absolute byte position.
+/// Reason for rejecting a frame. A rejected frame changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Session {
-    pub base: u64,
-    pub read_end: u64,
+pub enum PublishError {
+    /// The frame has no bytes.
+    Empty,
+    /// The frame is longer than `min(N, u16::MAX)` bytes.
+    TooLarge,
+    /// The frame would move the write position beyond `u64::MAX`.
+    Exhausted,
 }
 
-/// A single-producer rolling byte window with absolute reads and optional session pacing.
-/// Synchronization, scheduling and application policy belong to the caller.
-pub struct RollingStream<const N: usize> {
+/// A retained frame: absolute position, length and opaque tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame<T> {
+    pub position: u64,
+    pub len: u16,
+    pub tag: T,
+}
+
+/// Origin selection policy: values and a predicate. The tag is never interpreted.
+#[derive(Clone, Copy, Debug)]
+pub struct Selection<T> {
+    /// Target distance behind the live edge, in bytes.
+    pub lag: u64,
+    /// Frames preferred as an origin.
+    pub prefer: fn(&T) -> bool,
+    /// Largest distance from the target, in bytes, at which a preferred frame wins.
+    pub max_shift: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Entry<T> {
+    len: u16,
+    tag: T,
+}
+
+/// Bounded overwrite ring of opaque frames with a compact index of up to `K` frames.
+///
+/// Frames expire whole, oldest first, when their bytes or their index entry are needed.
+/// Production requires `&mut`; reads require `&self`. Synchronization belongs to the caller.
+pub struct RollingBuffer<const N: usize, const K: usize, T: Copy = ()> {
     data: [u8; N],
+    index: [Entry<T>; K],
+    head: usize,
+    count: usize,
+    oldest: u64,
     written: u64,
-    retain: u64,
-    max_lead: u64,
-    session: Option<Session>,
+    segment: u64,
 }
 
-impl<const N: usize> RollingStream<N> {
-    /// `retain` is the history kept at a new session's origin.
-    pub const fn new(retain: u64, max_lead: u64) -> Self {
-        assert!(N > 0);
-        assert!(retain <= max_lead && max_lead <= N as u64);
+impl<const N: usize, const K: usize, T: Copy> RollingBuffer<N, K, T> {
+    // Largest accepted frame.
+    const MAX_FRAME: usize = if N < u16::MAX as usize {
+        N
+    } else {
+        u16::MAX as usize
+    };
+
+    /// `blank` only initializes unused index slots.
+    pub const fn new(blank: T) -> Self {
+        assert!(N > 0 && K > 0);
         Self {
             data: [0; N],
+            index: [Entry { len: 0, tag: blank }; K],
+            head: 0,
+            count: 0,
+            oldest: 0,
             written: 0,
-            retain,
-            max_lead,
-            session: None,
+            segment: 0,
         }
     }
 
+    /// Publish a complete frame, expiring the oldest frames as needed, and return its position.
+    ///
+    /// One call expires at most `K` frames, each in constant time, then copies the frame once.
+    pub fn publish(&mut self, frame: &[u8], tag: T) -> Result<u64, PublishError> {
+        let len = frame.len();
+        if len == 0 {
+            return Err(PublishError::Empty);
+        }
+        if len > Self::MAX_FRAME {
+            return Err(PublishError::TooLarge);
+        }
+        let position = self.written;
+        let end = position
+            .checked_add(len as u64)
+            .ok_or(PublishError::Exhausted)?;
+        while self.count != 0 && (self.count == K || end - self.oldest > N as u64) {
+            self.oldest += u64::from(self.index[self.head].len);
+            self.head = (self.head + 1) % K;
+            self.count -= 1;
+        }
+        self.copy_in(position, frame);
+        self.index[(self.head + self.count) % K] = Entry {
+            len: len as u16,
+            tag,
+        };
+        self.count += 1;
+        self.written = end;
+        Ok(position)
+    }
+
+    /// Close the current segment: every retained frame expires and `segment` changes.
+    pub fn discontinuity(&mut self) {
+        self.head = 0;
+        self.count = 0;
+        self.oldest = self.written;
+        self.segment = self.segment.wrapping_add(1);
+    }
+
+    /// Exclusive end of published bytes, monotonic across segments.
     pub fn written(&self) -> u64 {
         self.written
     }
-    /// Oldest absolute byte position still physically retained.
-    pub fn oldest_position(&self) -> u64 {
-        self.written.saturating_sub(N as u64)
+
+    /// Start of the oldest retained frame, or `written` when nothing is retained.
+    pub fn oldest(&self) -> u64 {
+        self.oldest
     }
 
-    pub fn session(&self) -> Option<Session> {
-        self.session
+    /// Identifier of the current segment, compared for equality only.
+    pub fn segment(&self) -> u64 {
+        self.segment
     }
 
-    /// Rebase offset zero near the live edge, including after a disconnected interval.
-    pub fn begin_session(&mut self) -> Session {
-        let base = self.written - self.written.min(self.retain);
-        let session = Session {
-            base,
-            read_end: base,
-        };
-        self.session = Some(session);
-        session
-    }
-
-    pub fn end_session(&mut self) -> Option<Session> {
-        self.session.take()
-    }
-
-    /// Maximum safe next producer chunk. No session means the live edge keeps moving.
-    pub fn writable(&self) -> usize {
-        let allowance = self.session.map_or(N as u64, |s| {
-            self.max_lead
-                .saturating_sub(self.written.saturating_sub(s.read_end))
-        });
-        allowance.min(N as u64).min(u64::MAX - self.written) as usize
-    }
-
-    /// Returns the accepted prefix length; callers must retain any remaining input.
-    pub fn push(&mut self, input: &[u8]) -> usize {
-        let n = input.len().min(self.writable());
-        self.copy_block(&input[..n]);
-        n
-    }
-
-    // Caller has checked capacity and absolute position space.
-    fn copy_block(&mut self, input: &[u8]) {
-        let n = input.len();
-        let pos = (self.written % N as u64) as usize;
-        let first = n.min(N - pos);
-        self.data[pos..pos + first].copy_from_slice(&input[..first]);
-        self.data[..n - first].copy_from_slice(&input[first..n]);
-        self.written += n as u64;
-    }
-
-    /// Insert the entire block or reject it without changing the window or session.
+    /// Copy a complete half-open range, or zero-fill `out` and report why it is unavailable.
     ///
-    /// Returns false if the block exceeds `writable()` (capacity, producer lead or
-    /// remaining absolute position space). An empty block succeeds without changes.
-    /// This operation is not a synchronization primitive: callers own exclusive access.
-    pub fn try_push_exact(&mut self, input: &[u8]) -> bool {
-        if input.len() > self.writable() {
-            return false;
-        }
-        self.push(input);
-        true
-    }
-
-    /// Insert an entire block, ignoring consumer backpressure.
-    ///
-    /// Old bytes may expire; the consumer session and its cursors are unchanged.
-    /// Reject oversized blocks or absolute position overflow without mutation.
-    /// Empty blocks succeed without mutation. Exclusive access is required.
-    pub fn try_push_overwrite(&mut self, input: &[u8]) -> bool {
-        if input.len() > N || input.len() as u64 > u64::MAX - self.written {
-            return false;
-        }
-        self.copy_block(input);
-        true
-    }
-
-    /// Classify the complete half-open range starting at `position` with `len` bytes.
-    ///
-    /// Empty ranges are always [`ReadStatus::Ready`]. A nonempty range starting
-    /// before [`Self::oldest_position`] is [`ReadStatus::Expired`], even if its end
-    /// is in the future or overflows. Otherwise an end beyond [`Self::written`] or
-    /// an overflowing end is [`ReadStatus::Pending`]. All other ranges are ready.
-    /// This query takes constant time and does not consult the session.
-    pub fn range_status(&self, position: u64, len: usize) -> ReadStatus {
-        if len == 0 {
-            return ReadStatus::Ready;
-        }
-        if position < self.oldest_position() {
-            return ReadStatus::Expired;
-        }
-        match position.checked_add(len as u64) {
-            Some(end) if end <= self.written => ReadStatus::Ready,
-            _ => ReadStatus::Pending,
-        }
-    }
-
-    /// Read bytes at an absolute position without updating any consumer state.
-    ///
-    /// Uses [`Self::range_status`] for the complete output range. Copies all bytes
-    /// on [`ReadStatus::Ready`] and zero-fills the entire output otherwise.
+    /// Empty ranges are `Ready`; a range starting before `oldest` is `Expired`; a range
+    /// ending after `written` or overflowing is `Pending`.
     pub fn read_at(&self, position: u64, out: &mut [u8]) -> ReadStatus {
         let status = self.range_status(position, out.len());
         if status == ReadStatus::Ready {
@@ -153,32 +149,64 @@ impl<const N: usize> RollingStream<N> {
         status
     }
 
-    /// Relative session read. Unavailable reads fill output with zeroes and do not
-    /// advance backpressure. Far-ahead probe policy is deliberately left to callers.
-    pub fn read(&mut self, offset: u64, out: &mut [u8]) -> ReadStatus {
-        out.fill(0);
-        let Some(mut session) = self.session else {
-            return ReadStatus::Pending;
-        };
-        let Some(start) = session.base.checked_add(offset) else {
-            return ReadStatus::Pending;
-        };
-        let Some(end) = start.checked_add(out.len() as u64) else {
-            return ReadStatus::Pending;
-        };
-        if end > self.written {
-            return ReadStatus::Pending;
+    /// Retained frames of the current segment, oldest first (or newest first with `rev`).
+    pub fn frames(&self) -> impl DoubleEndedIterator<Item = Frame<T>> + '_ {
+        Frames {
+            buffer: self,
+            front: 0,
+            back: self.count,
+            front_position: self.oldest,
+            back_end: self.written,
         }
-        if start < self.oldest_position() {
-            return ReadStatus::Expired;
-        }
-        self.copy_out(start, out);
-        session.read_end = session.read_end.max(end);
-        self.session = Some(session);
-        ReadStatus::Ready
     }
 
-    // Caller has checked that the whole range is retained or empty.
+    /// Choose an origin frame. `None` only when no frame is retained.
+    ///
+    /// The target is `max(oldest, written - lag)`. The preferred frame nearest to the
+    /// target within `max_shift` wins, otherwise the nearest frame. Ties pick the older.
+    pub fn select_origin(&self, selection: &Selection<T>) -> Option<u64> {
+        let target = self.written.saturating_sub(selection.lag).max(self.oldest);
+        let mut preferred: Option<(u64, u64)> = None;
+        let mut nearest: Option<(u64, u64)> = None;
+        for frame in self.frames() {
+            let distance = frame.position.abs_diff(target);
+            let candidate = Some((distance, frame.position));
+            if nearest.is_none_or(|(best, _)| distance < best) {
+                nearest = candidate;
+            }
+            if distance <= selection.max_shift
+                && (selection.prefer)(&frame.tag)
+                && preferred.is_none_or(|(best, _)| distance < best)
+            {
+                preferred = candidate;
+            }
+        }
+        preferred.or(nearest).map(|(_, position)| position)
+    }
+
+    fn range_status(&self, position: u64, len: usize) -> ReadStatus {
+        if len == 0 {
+            return ReadStatus::Ready;
+        }
+        if position < self.oldest {
+            return ReadStatus::Expired;
+        }
+        match position.checked_add(len as u64) {
+            Some(end) if end <= self.written => ReadStatus::Ready,
+            _ => ReadStatus::Pending,
+        }
+    }
+
+    // Caller has checked the length against N.
+    fn copy_in(&mut self, position: u64, input: &[u8]) {
+        let n = input.len();
+        let pos = (position % N as u64) as usize;
+        let first = n.min(N - pos);
+        self.data[pos..pos + first].copy_from_slice(&input[..first]);
+        self.data[..n - first].copy_from_slice(&input[first..]);
+    }
+
+    // Caller has checked that the whole range is retained.
     fn copy_out(&self, position: u64, out: &mut [u8]) {
         let pos = (position % N as u64) as usize;
         let first = out.len().min(N - pos);
@@ -188,314 +216,175 @@ impl<const N: usize> RollingStream<N> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+struct Frames<'a, const N: usize, const K: usize, T: Copy> {
+    buffer: &'a RollingBuffer<N, K, T>,
+    front: usize,
+    back: usize,
+    front_position: u64,
+    back_end: u64,
+}
 
-    #[test]
-    fn pacing_wrap_and_rebase() {
-        let mut s = RollingStream::<12>::new(8, 10);
-        assert_eq!(s.push(b"abcdefghijkl"), 12);
-        assert_eq!(s.begin_session().base, 4);
-        assert_eq!(s.push(b"mnop"), 2);
-        assert_eq!(s.writable(), 0);
-        let mut out = [0; 4];
-        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"efgh");
-        assert_eq!(s.push(b"opqr"), 4);
-        assert_eq!(s.read(8, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"mnop");
-        let consumed = s.session().unwrap().read_end;
-        assert_eq!(s.read(4, &mut out), ReadStatus::Ready);
-        assert_eq!(s.session().unwrap().read_end, consumed);
-        s.end_session();
-        assert_eq!(s.push(b"stuvwxyz0123"), 12);
-        assert_eq!(s.begin_session().base, 22);
-        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"wxyz");
-    }
-
-    #[test]
-    fn unavailable_reads_do_not_consume() {
-        let mut s = RollingStream::<8>::new(4, 6);
-        let mut out = [1; 4];
-        assert_eq!(s.read(0, &mut out), ReadStatus::Pending);
-        assert_eq!(out, [0; 4]);
-        s.begin_session();
-        s.push(b"abcdef");
-        assert_eq!(s.read(4, &mut out), ReadStatus::Pending);
-        assert_eq!(s.read(u64::MAX, &mut out), ReadStatus::Pending);
-        assert_eq!(s.session().unwrap().read_end, 0);
-        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
-        s.push(b"ghij");
-        assert_eq!(s.read(0, &mut out), ReadStatus::Expired);
-        assert_eq!(out, [0; 4]);
-    }
-
-    #[test]
-    fn continuous_position_exceeds_old_file_extent() {
-        let mut s = RollingStream::<96_000>::new(64_000, 80_000);
-        let chunk = [7; 2048];
-        for _ in 0..2048 {
-            assert_eq!(s.push(&chunk), chunk.len());
-        }
-        assert!(s.written() > 2 * 1024 * 1024);
-        s.begin_session();
-        let mut out = [0; 512];
-        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
-        assert_eq!(out, [7; 512]);
-    }
-
-    #[test]
-    fn exact_block_fills_remaining_lead_and_preserves_session() {
-        let mut s = RollingStream::<12>::new(8, 10);
-        assert_eq!(s.push(b"abcdefghijkl"), 12);
-        let session = s.begin_session();
-        assert_eq!(s.writable(), 2);
-        assert!(s.try_push_exact(b"mn"));
-        assert_eq!(s.written(), 14);
-        assert_eq!(s.writable(), 0);
-        assert_eq!(s.session(), Some(session));
-        let mut out = [0; 10];
-        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"efghijklmn");
-    }
-
-    #[test]
-    fn rejected_block_leaves_bytes_and_cursors_unchanged() {
-        let mut s = RollingStream::<12>::new(8, 10);
-        s.push(b"abcdefghijkl");
-        s.begin_session();
-        let before = (s.data, s.written(), s.session(), s.writable());
-        assert!(!s.try_push_exact(b"mno"));
-        assert_eq!((s.data, s.written(), s.session(), s.writable()), before);
-        assert!(s.try_push_exact(b"mn"));
-        let full = (s.data, s.written(), s.session(), s.writable());
-        assert!(!s.try_push_exact(b"o"));
-        assert_eq!((s.data, s.written(), s.session(), s.writable()), full);
-        let mut out = [0; 4];
-        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"efgh");
-        assert!(s.try_push_exact(b"opqr"));
-        assert_eq!(s.read(10, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"opqr");
-    }
-
-    #[test]
-    fn exact_block_wraps_without_a_session() {
-        let mut s = RollingStream::<8>::new(8, 8);
-        assert!(s.try_push_exact(b"abcdef"));
-        assert!(s.try_push_exact(b"ghijkl"));
-        assert_eq!(s.written(), 12);
-        assert_eq!(s.session(), None);
-        assert!(s.try_push_exact(b"mnopqrst"));
-        assert_eq!(s.written(), 20);
-        s.begin_session();
-        let mut out = [0; 8];
-        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"mnopqrst");
-    }
-
-    #[test]
-    fn oversized_and_empty_blocks_without_a_session() {
-        let mut s = RollingStream::<8>::new(4, 6);
-        s.push(b"abcdef");
-        let before = (s.data, s.written(), s.session(), s.writable());
-        assert!(!s.try_push_exact(b"123456789"));
-        assert!(s.try_push_exact(b""));
-        assert_eq!((s.data, s.written(), s.session(), s.writable()), before);
-    }
-
-    #[test]
-    fn position_exhaustion_rejects_whole_block_and_accepts_empty() {
-        let mut s = RollingStream::<8>::new(4, 6);
-        s.written = u64::MAX - 2;
-        let before = (s.data, s.written(), s.session(), s.writable());
-        assert!(!s.try_push_exact(b"abc"));
-        assert_eq!((s.data, s.written(), s.session(), s.writable()), before);
-        assert!(s.try_push_exact(b"ab"));
-        assert_eq!(s.written(), u64::MAX);
-        s.begin_session();
-        let full = (s.data, s.written(), s.session(), s.writable());
-        assert!(!s.try_push_exact(b"c"));
-        assert!(s.try_push_exact(b""));
-        assert_eq!((s.data, s.written(), s.session(), s.writable()), full);
-    }
-
-    #[test]
-    fn overwrite_ignores_lead_but_preserves_session_and_retained_bytes() {
-        let mut s = RollingStream::<12>::new(8, 10);
-        assert!(s.try_push_exact(b"abcdefghijkl"));
-        let session = s.begin_session();
-        assert!(s.try_push_overwrite(b"mnopqr"));
-        assert_eq!(s.written(), 18);
-        assert_eq!(s.oldest_position(), 6);
-        assert_eq!(s.session(), Some(session));
-        assert_eq!(s.writable(), 0);
-        let mut out = [0; 4];
-        assert_eq!(s.read(0, &mut out), ReadStatus::Expired);
-        assert_eq!(out, [0; 4]);
-        assert_eq!(s.session(), Some(session));
-        assert_eq!(s.read(2, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"ghij");
-        assert_eq!(s.writable(), 2);
-        assert!(s.try_push_exact(b"st"));
-        assert_eq!(s.read(6, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"klmn");
-    }
-
-    #[test]
-    fn overwrite_full_capacity_and_rejection_are_atomic() {
-        let mut s = RollingStream::<8>::new(4, 6);
-        s.push(b"abc");
-        s.begin_session();
-        let before = (s.data, s.written(), s.session());
-        assert!(s.try_push_overwrite(b""));
-        assert!(!s.try_push_overwrite(b"123456789"));
-        assert_eq!((s.data, s.written(), s.session()), before);
-        assert!(s.try_push_overwrite(b"12345678"));
-        assert_eq!(s.session(), before.2);
-        assert_eq!(s.oldest_position(), 3);
-        s.end_session();
-        s.begin_session();
-        let mut out = [0; 4];
-        assert_eq!(s.read(0, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"5678");
-    }
-
-    #[test]
-    fn overwrite_position_exhaustion_is_atomic() {
-        let mut s = RollingStream::<8>::new(4, 6);
-        s.written = u64::MAX - 2;
-        s.begin_session();
-        let before = (s.data, s.written(), s.session());
-        assert!(!s.try_push_overwrite(b"abc"));
-        assert_eq!((s.data, s.written(), s.session()), before);
-        assert!(s.try_push_overwrite(b"ab"));
-        let full = (s.data, s.written(), s.session());
-        assert!(s.try_push_overwrite(b""));
-        assert!(!s.try_push_overwrite(b"c"));
-        assert_eq!((s.data, s.written(), s.session()), full);
-    }
-
-    #[test]
-    fn absolute_ranges_apply_whole_range_precedence() {
-        use ReadStatus::{Expired, Pending, Ready};
-
-        let mut s = RollingStream::<8>::new(4, 6);
-        assert_eq!(s.range_status(0, 1), Pending);
-        assert_eq!(s.read_at(0, &mut []), Ready);
-        assert!(s.try_push_overwrite(b"abcdefgh"));
-        assert!(s.try_push_overwrite(b"ijkl"));
-        assert_eq!((s.oldest_position(), s.written()), (4, 12));
-
-        // Empty ranges are ready before, inside and after the retained window.
-        for position in [0, 4, 12, 13, u64::MAX] {
-            assert_eq!(s.range_status(position, 0), Ready);
-            assert_eq!(s.read_at(position, &mut []), Ready);
-        }
-
-        assert_eq!(s.range_status(4, 8), Ready);
-        assert_eq!(s.range_status(11, 1), Ready);
-        for (position, len, status) in [
-            (2, 1, Expired),  // Entirely expired.
-            (3, 2, Expired),  // Expired prefix and retained suffix.
-            (3, 10, Expired), // Expired prefix and future suffix.
-            (4, 9, Pending),  // Starts at oldest; larger than capacity.
-            (11, 2, Pending), // Retained prefix and future suffix.
-            (12, 1, Pending), // Starts at the write position.
-            (13, 1, Pending), // Entirely in the future.
-        ] {
-            let mut out = [0xff; 10];
-            assert_eq!(s.range_status(position, len), status);
-            assert_eq!(s.read_at(position, &mut out[..len]), status);
-            assert_eq!(&out[..len], &[0; 10][..len]);
-            assert!(out[len..].iter().all(|&byte| byte == 0xff));
-        }
-        assert_eq!(s.session(), None);
-    }
-
-    #[test]
-    fn absolute_read_wraps_without_aliasing_expired_bytes() {
-        let mut s = RollingStream::<7>::new(0, 0);
-        assert!(s.try_push_overwrite(b"abcde"));
-        assert!(s.try_push_overwrite(b"fghijkl"));
-
-        let mut full = [0; 7];
-        assert_eq!(s.read_at(5, &mut full), ReadStatus::Ready);
-        assert_eq!(&full, b"fghijkl");
-        let mut out = [0; 4];
-        assert_eq!(s.read_at(6, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"ghij");
-        assert_eq!(s.read_at(0, &mut out), ReadStatus::Expired);
-        assert_eq!(out, [0; 4]);
-        assert_eq!(s.read_at(7, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"hijk");
-    }
-
-    #[test]
-    fn independent_absolute_readers_leave_legacy_pacing_untouched() {
-        let mut s = RollingStream::<8>::new(4, 4);
-        assert!(s.try_push_overwrite(b"abcdefgh"));
-        let session = s.begin_session();
-        let (mut first, mut second) = ([0; 2], [0; 2]);
-
-        {
-            let window = &s;
-            assert_eq!(window.read_at(4, &mut first), ReadStatus::Ready);
-            assert_eq!(&first, b"ef");
-            assert_eq!(window.read_at(7, &mut second), ReadStatus::Pending);
-            assert_eq!(second, [0; 2]);
-        }
-        assert_eq!(s.session(), Some(session));
-        assert_eq!(s.writable(), 0);
-        assert!(s.try_push_overwrite(b"ijkl"));
-        assert_eq!(s.read_at(7, &mut second), ReadStatus::Ready);
-        assert_eq!(&second, b"hi");
-        assert_eq!(s.read_at(6, &mut first), ReadStatus::Ready);
-        assert_eq!(&first, b"gh");
-
-        assert!(s.try_push_overwrite(b"mn"));
-        assert_eq!(s.read_at(4, &mut first), ReadStatus::Expired);
-        assert_eq!(first, [0; 2]);
-        assert_eq!(s.read_at(9, &mut second), ReadStatus::Ready);
-        assert_eq!(&second, b"jk");
-        assert_eq!(s.session(), Some(session));
-        assert_eq!(s.writable(), 0);
-
-        // Legacy mixed ranges retain their original Pending precedence.
-        let mut mixed = [0xff; 11];
-        assert_eq!(
-            s.range_status(session.base, mixed.len()),
-            ReadStatus::Expired
-        );
-        assert_eq!(s.read(0, &mut mixed), ReadStatus::Pending);
-        assert_eq!(mixed, [0; 11]);
-        assert_eq!(s.session(), Some(session));
-    }
-
-    #[test]
-    fn absolute_ranges_handle_the_position_limit_without_wrapping() {
-        let mut s = RollingStream::<8>::new(0, 0);
-        s.written = u64::MAX - 8;
-        assert!(s.try_push_overwrite(b"abcdefgh"));
-        assert_eq!(s.written(), u64::MAX);
-
-        let mut out = [0; 8];
-        assert_eq!(s.read_at(u64::MAX - 8, &mut out), ReadStatus::Ready);
-        assert_eq!(&out, b"abcdefgh");
-        assert_eq!(s.read_at(u64::MAX - 1, &mut out[..1]), ReadStatus::Ready);
-        assert_eq!(out[0], b'h');
-        assert_eq!(s.read_at(u64::MAX - 1, &mut out), ReadStatus::Pending);
-        assert_eq!(out, [0; 8]);
-        assert_eq!(s.range_status(u64::MAX, 1), ReadStatus::Pending);
-        assert_eq!(s.range_status(u64::MAX, 0), ReadStatus::Ready);
-        assert_eq!(s.range_status(u64::MAX - 9, 10), ReadStatus::Expired);
-    }
-
-    #[test]
-    #[should_panic]
-    fn invalid_capacity_is_rejected() {
-        let _ = RollingStream::<8>::new(7, 6);
+impl<const N: usize, const K: usize, T: Copy> Frames<'_, N, K, T> {
+    fn entry(&self, i: usize) -> Entry<T> {
+        self.buffer.index[(self.buffer.head + i) % K]
     }
 }
+
+impl<const N: usize, const K: usize, T: Copy> Iterator for Frames<'_, N, K, T> {
+    type Item = Frame<T>;
+
+    fn next(&mut self) -> Option<Frame<T>> {
+        if self.front == self.back {
+            return None;
+        }
+        let entry = self.entry(self.front);
+        let frame = Frame {
+            position: self.front_position,
+            len: entry.len,
+            tag: entry.tag,
+        };
+        self.front += 1;
+        self.front_position += u64::from(entry.len);
+        Some(frame)
+    }
+}
+
+impl<const N: usize, const K: usize, T: Copy> DoubleEndedIterator for Frames<'_, N, K, T> {
+    fn next_back(&mut self) -> Option<Frame<T>> {
+        if self.front == self.back {
+            return None;
+        }
+        self.back -= 1;
+        let entry = self.entry(self.back);
+        self.back_end -= u64::from(entry.len);
+        Some(Frame {
+            position: self.back_end,
+            len: entry.len,
+            tag: entry.tag,
+        })
+    }
+}
+
+/// Outcome of [`Consumer::peek`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Peek {
+    /// The first `len` bytes of the output were written. `discontinuity` stays set until
+    /// a successful [`Consumer::consume`] after the position was bound or realigned.
+    Ready { len: usize, discontinuity: bool },
+    /// No byte is available at the position yet. The output is untouched.
+    Pending,
+    /// The position expired and realignment is disabled. The output is untouched.
+    Expired,
+    /// No frame is retained to bind or realign the position. The output is untouched.
+    NoOrigin,
+}
+
+/// Reason for rejecting [`Consumer::consume`]. A rejection changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsumeError {
+    /// No bytes are waiting from the last `peek`.
+    NoPendingPeek,
+    /// The length is zero or exceeds the bytes copied by the last `peek`.
+    InvalidLength,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cursor {
+    position: u64,
+    segment: u64,
+}
+
+/// Independent sequential cursor over a [`RollingBuffer`]; the buffer never knows it.
+///
+/// One delivery at a time: a `consume` must follow the `peek` whose bytes it validates.
+/// Use a consumer only with the buffer that bound it.
+#[derive(Debug)]
+pub struct Consumer<T> {
+    cursor: Option<Cursor>,
+    pending: usize,
+    discontinuity: bool,
+    selection: Selection<T>,
+    realign: bool,
+}
+
+impl<T: Copy> Consumer<T> {
+    /// A stopped consumer; its first `peek` binds a position with `selection`.
+    pub const fn new(selection: Selection<T>, realign: bool) -> Self {
+        Self {
+            cursor: None,
+            pending: 0,
+            discontinuity: false,
+            selection,
+            realign,
+        }
+    }
+
+    /// Copy available bytes at the position into `out` without advancing.
+    ///
+    /// Binds a stopped consumer, or realigns an expired one when enabled, to
+    /// [`RollingBuffer::select_origin`]. Copies at most `out.len()` bytes.
+    pub fn peek<const N: usize, const K: usize>(
+        &mut self,
+        buffer: &RollingBuffer<N, K, T>,
+        out: &mut [u8],
+    ) -> Peek {
+        self.pending = 0;
+        let valid = self
+            .cursor
+            .is_some_and(|c| c.segment == buffer.segment && c.position >= buffer.oldest);
+        if !valid {
+            if self.cursor.is_some() && !self.realign {
+                return Peek::Expired;
+            }
+            let Some(position) = buffer.select_origin(&self.selection) else {
+                return Peek::NoOrigin;
+            };
+            self.cursor = Some(Cursor {
+                position,
+                segment: buffer.segment,
+            });
+            self.discontinuity = true;
+        }
+        let position = self.cursor.map_or(0, |c| c.position);
+        let available = buffer.written - position;
+        if available == 0 {
+            return Peek::Pending;
+        }
+        let len = (out.len() as u64).min(available) as usize;
+        buffer.copy_out(position, &mut out[..len]);
+        self.pending = len;
+        Peek::Ready {
+            len,
+            discontinuity: self.discontinuity,
+        }
+    }
+
+    /// Advance by `n` bytes copied by the last `peek`.
+    pub fn consume(&mut self, n: usize) -> Result<(), ConsumeError> {
+        if self.pending == 0 {
+            return Err(ConsumeError::NoPendingPeek);
+        }
+        if n == 0 || n > self.pending {
+            return Err(ConsumeError::InvalidLength);
+        }
+        if let Some(cursor) = &mut self.cursor {
+            cursor.position += n as u64;
+        }
+        self.pending = 0;
+        self.discontinuity = false;
+        Ok(())
+    }
+
+    /// Abandon the position; the next `peek` binds a new one.
+    pub fn stop(&mut self) {
+        self.cursor = None;
+        self.pending = 0;
+    }
+
+    pub fn position(&self) -> Option<u64> {
+        self.cursor.map(|c| c.position)
+    }
+}
+
+#[cfg(test)]
+mod tests;
