@@ -247,11 +247,6 @@ impl<const N: usize, const K: usize, T: Copy> Iterator for Frames<'_, N, K, T> {
         self.front_position += u64::from(entry.len);
         Some(frame)
     }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.back - self.front;
-        (n, Some(n))
-    }
 }
 
 impl<const N: usize, const K: usize, T: Copy> DoubleEndedIterator for Frames<'_, N, K, T> {
