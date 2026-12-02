@@ -2,7 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 use iobewi_mp3_framer::{FrameInfo, Framer, FramerEvent, MIN_FRAME_LEN};
-use iobewi_rolling_stream::RollingStream;
+use iobewi_rolling_stream::RollingBuffer;
 
 pub use iobewi_rolling_stream::ReadStatus;
 
@@ -84,14 +84,7 @@ impl<const N: usize, const INDEX: usize> Mp3Stream<N, INDEX> {
         Self {
             framer: Framer::new(),
             window: Window {
-                bytes: RollingStream::new(0, 0),
-                index: [FrameEntry {
-                    length: 0,
-                    main_data_begin: 0,
-                }; INDEX],
-                head: 0,
-                len: 0,
-                head_position: 0,
+                bytes: RollingBuffer::new(0),
                 segment_start: 0,
             },
         }
@@ -132,16 +125,10 @@ impl<const N: usize, const INDEX: usize> Mp3Stream<N, INDEX> {
 
     /// Iterate over the complete retained frames of the current segment, oldest first.
     pub fn frames(&self) -> impl Iterator<Item = FrameDescriptor> + '_ {
-        let window = &self.window;
-        (0..window.len).scan(window.head_position, |position, i| {
-            let entry = window.index[(window.head + i) % INDEX];
-            let frame = FrameDescriptor {
-                position: *position,
-                length: entry.length,
-                main_data_begin: entry.main_data_begin,
-            };
-            *position += u64::from(entry.length);
-            Some(frame)
+        self.window.bytes.frames().map(|frame| FrameDescriptor {
+            position: frame.position,
+            length: frame.len,
+            main_data_begin: frame.tag,
         })
     }
 
@@ -189,12 +176,8 @@ impl<const N: usize, const INDEX: usize> Mp3Stream<N, INDEX> {
 
     /// Read at an absolute position in the current segment. A nonempty range
     /// starting before the segment is expired even if its bytes are still in RAM.
-    /// Other range and output rules follow `RollingStream::read_at`.
+    /// Other range and output rules follow `RollingBuffer::read_at`.
     pub fn read_at(&self, position: u64, out: &mut [u8]) -> ReadStatus {
-        if !out.is_empty() && position < self.window.segment_start {
-            out.fill(0);
-            return ReadStatus::Expired;
-        }
         self.window.bytes.read_at(position, out)
     }
 
@@ -221,50 +204,19 @@ impl<const N: usize, const INDEX: usize> Default for Mp3Stream<N, INDEX> {
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct FrameEntry {
-    length: u16,
-    main_data_begin: u16,
-}
-
 struct Window<const N: usize, const INDEX: usize> {
-    bytes: RollingStream<N>,
-    index: [FrameEntry; INDEX],
-    head: usize,
-    len: usize,
-    head_position: u64,
+    bytes: RollingBuffer<N, INDEX, u16>,
     segment_start: u64,
 }
 
 impl<const N: usize, const INDEX: usize> Window<N, INDEX> {
     fn push_frame(&mut self, bytes: &[u8], info: FrameInfo) -> bool {
-        if !self.bytes.try_push_overwrite(bytes) {
-            return false;
-        }
-
-        let oldest = self.bytes.oldest_position();
-        while self.len != 0 && self.head_position < oldest {
-            self.head_position += u64::from(self.index[self.head].length);
-            self.head = (self.head + 1) % INDEX;
-            self.len -= 1;
-        }
-        // All surviving entries and the new frame fit fully in N bytes. Each
-        // occupies at least MIN_FRAME_LEN bytes, so the new slot is available.
-        debug_assert!(self.len < INDEX);
-        self.index[(self.head + self.len) % INDEX] = FrameEntry {
-            length: info.length as u16,
-            main_data_begin: info.main_data_begin,
-        };
-        self.len += 1;
-        true
+        self.bytes.publish(bytes, info.main_data_begin).is_ok()
     }
 
     fn discontinuity(&mut self) {
+        self.bytes.discontinuity();
         self.segment_start = self.bytes.written();
-        self.head_position = self.segment_start;
-        self.head = 0;
-        self.len = 0;
     }
 }
 
