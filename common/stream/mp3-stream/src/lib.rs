@@ -1,9 +1,10 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
-use iobewi_mp3_framer::{FrameInfo, Framer, FramerEvent, MIN_FRAME_LEN};
+use iobewi_mp3_framer::{Framer, FramerEvent, MIN_FRAME_LEN};
 use iobewi_rolling_stream::RollingBuffer;
 
+pub use iobewi_mp3_framer::FrameInfo;
 pub use iobewi_rolling_stream::ReadStatus;
 
 /// Index entries for which the byte window, never the index, bounds retention,
@@ -111,6 +112,27 @@ impl<const N: usize, const INDEX: usize> Mp3Stream<N, INDEX> {
             FramerEvent::Discontinuity => window.discontinuity(),
         });
         report
+    }
+
+    /// Publish at once one frame already confirmed by the caller's framer.
+    ///
+    /// `frame` must be the frame `info` describes: `info.length` bytes starting with an MPEG sync
+    /// word. The frame is not confirmed again and need not be compatible with the previous one, so
+    /// a change of sample rate or version keeps the retained history; no segment closes.
+    ///
+    /// Returns `false` and changes nothing, published frames and `push` input alike, when the frame
+    /// does not match `info` or exceeds the window or the position space. Once the frame is
+    /// published, input that `push` holds and has not published (an incomplete frame, or a complete
+    /// one awaiting the next header) is discarded, so it is never published after this frame; the
+    /// next `push` searches for synchronization again, without a discontinuity.
+    pub fn push_frame(&mut self, frame: &[u8], info: FrameInfo) -> bool {
+        let coherent =
+            frame.len() == info.length && frame.len() >= 4 && frame[0] == 0xff && frame[1] >= 0xe0;
+        if !coherent || !self.window.push_frame(frame, info) {
+            return false;
+        }
+        self.framer.reset();
+        true
     }
 
     /// Discard incomplete input and start a segment at the current write position.
