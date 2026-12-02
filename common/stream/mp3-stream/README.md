@@ -69,27 +69,42 @@ existing wraparound copy.
 
 ## Sizing the index
 
-`Mp3Stream::<N, INDEX>::new()` accepts any `INDEX > 0`. Two sizing rules
-answer different questions:
+`Mp3Stream::<N, INDEX>::new()` accepts any `INDEX > 0`. A frame expires, whole,
+when the incoming frame would exceed either limit: the `N` bytes of the window
+or the `INDEX` entries of the index. Two sizing rules answer different
+questions:
 
-- **Guaranteed byte retention.** If no frame of the stream is shorter than `L`
-  bytes, `INDEX >= N / L` guarantees that the index never binds first, whatever
-  the frame sequence, VBR included. `index_capacity(N) = N / 24` is this rule
-  for the framer's minimum supported frame of 24 bytes; it is the historical
-  sizing and stays valid. For MPEG-1 Layer III at 32, 44.1 or 48 kHz, no frame
-  is shorter than 96 bytes, so `N / 96` gives the same guarantee for those
-  streams.
+- **No extra expiry from a full index.** If no frame of the stream is shorter
+  than `L` bytes, `INDEX >= floor(N / L)` guarantees that the index is never
+  full while the byte window still has room: no frame expires because of the
+  index, whatever the frame sequence, VBR included. `index_capacity(N) = N / 24`
+  is this rule for the framer's minimum supported frame of 24 bytes; it is the
+  historical sizing and stays valid. For MPEG-1 Layer III at 32, 44.1 or
+  48 kHz, no frame is shorter than 96 bytes, so `N / 96` gives the same
+  guarantee for those streams.
 - **Average-based sizing.** `INDEX = N / A`, with `A` the average frame size of
-  the expected streams, makes the byte window bind on average only. In VBR, a
-  run of frames shorter than `A` lets the index bind first; retention then
-  drops below `N` bytes. It is a capacity estimate, not a guarantee.
+  the expected streams, keeps the index from filling first on average only. In
+  VBR, a run of frames shorter than `A` fills the index first and frames
+  expire earlier. It is a capacity estimate, not a guarantee.
 
-When the index binds, the retained bytes are the sum of the last `INDEX` frame
-lengths. An `OriginPolicy` whose `minimum_available` exceeds what is retained
-returns no origin, so choose `minimum_available` within the guaranteed
-retention. The index never bounds playing time below `INDEX` frames: one MPEG
-Layer III frame lasts at least 24 ms (1,152 samples at 48 kHz or 576 at
-24 kHz).
+Neither rule guarantees `N` retained bytes. Frames expire whole, so the
+retained bytes can stay below `N` even when the index is large enough. With
+`N = 98,304`, `INDEX = 1,024` and frames of 576 bytes, 170 frames fit and
+97,920 bytes are retained. When the index is full, the retained bytes are the
+sum of the last `INDEX` frame lengths.
+
+`select_origin()` only considers retained frames, and `minimum_available` is
+measured from a frame to the live edge. A policy whose `minimum_available`
+exceeds what is actually retained returns no origin. Once frames have started
+to expire in the current segment, at least `N - M + 1` bytes are retained when
+the index cannot fill first, with `M` the longest frame of the stream; when it
+can, the bound is the smaller of that and `INDEX` times the shortest frame.
+Choose `minimum_available` within that bound.
+
+The playing time retained follows the number of frames actually retained,
+whichever limit expired the older ones. Each MPEG Layer III frame lasts at
+least 24 ms (1,152 samples at 48 kHz or 576 at 24 kHz). `INDEX` frames, about
+24.6 s for `INDEX = 1,024`, is only an upper bound on that count.
 
 Measured with Rust 1.99.1 on `riscv32imc-unknown-none-elf`, including the
 framer's fixed scratch buffer:
