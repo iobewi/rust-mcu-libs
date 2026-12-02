@@ -309,6 +309,13 @@ fn empty_destination_binds_but_records_no_pending_peek() {
     );
     assert_eq!(c.position(), Some(0));
     assert_eq!(c.consume(1), Err(ConsumeError::NoPendingPeek));
+
+    // At the live edge, no byte is available: Pending takes precedence.
+    c.peek(&b, &mut [0; 2]);
+    c.consume(2).unwrap();
+    assert_eq!(c.position(), Some(b.written()));
+    assert_eq!(c.peek(&b, &mut []), Peek::Pending);
+    assert_eq!(c.consume(1), Err(ConsumeError::NoPendingPeek));
 }
 
 #[test]

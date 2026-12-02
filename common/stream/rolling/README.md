@@ -80,8 +80,9 @@ to it, so consumers are created and dropped freely.
 Each bind or realignment sets the `discontinuity` flag. Every `Ready` reports it, and only
 a successful `consume` clears it, so a notice is not lost when a delivery is abandoned.
 On `Ready`, `out[len..]` is left untouched; on any other result `out` is untouched.
-`peek` never zero-fills. An empty `out` returns `Ready { len: 0, .. }` (after binding if
-needed) and records nothing to consume.
+`peek` never zero-fills. An empty `out` follows the same steps: after binding or
+realignment if needed, it returns `Pending` when the position has reached `written()`,
+otherwise `Ready { len: 0, .. }`. In both cases nothing is recorded to consume.
 
 `consume(n)` advances by `n` bytes of the latest `peek`. It requires a pending peek
 (`NoPendingPeek`) and `1 <= n <= len` (`InvalidLength`); a rejection changes nothing.
