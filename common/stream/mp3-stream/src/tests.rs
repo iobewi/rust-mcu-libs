@@ -369,3 +369,168 @@ fn mpeg1_minimum_frame_sizing_keeps_the_byte_window_binding() {
     assert_eq!(stream.frames().count(), INDEX);
     assert_eq!(stream.written() - oldest, CAPACITY as u64);
 }
+
+// ---- push_frame: frames confirmed by the caller ------------------------------------------------
+
+const CBR_44: [u8; 4] = [0xff, 0xfb, 0x90, 0]; // MPEG-1, 128 kbit/s, 44.1 kHz: 417 bytes
+
+/// The frame and its info as an external framer confirms them.
+fn confirmed<const L: usize>(header: [u8; 4], tag: u8, reservoir: u16) -> ([u8; L], FrameInfo) {
+    let bytes = frame::<L>(header, tag, reservoir);
+    let mut framer = Framer::new();
+    let mut info = None;
+    framer.push(&bytes, |_, _| unreachable!());
+    framer.push(&header, |f, i| {
+        assert_eq!(f, &bytes[..]);
+        info = Some(i);
+    });
+    (bytes, info.unwrap())
+}
+
+fn retained<const N: usize, const K: usize>(stream: &Mp3Stream<N, K>) -> Vec<FrameDescriptor> {
+    stream.frames().collect()
+}
+
+fn bytes_at<const N: usize, const K: usize>(
+    stream: &Mp3Stream<N, K>,
+    position: u64,
+    len: usize,
+) -> Vec<u8> {
+    let mut out = std::vec![0; len];
+    assert_eq!(stream.read_at(position, &mut out), Ready);
+    out
+}
+
+#[test]
+fn push_frame_publishes_at_once_with_its_bytes_position_and_reservoir() {
+    let mut stream = Mp3Stream::<4096, { index_capacity(4096) }>::new();
+    let (a, a_info) = confirmed::<384>(CBR, 1, 0);
+    let (b, b_info) = confirmed::<576>(VBR, 2, 511);
+    assert!(stream.push_frame(&a, a_info));
+    assert_eq!(stream.written(), 384, "no next header is needed");
+    assert!(stream.push_frame(&b, b_info));
+    assert_eq!(stream.written(), 960);
+    assert_eq!(
+        retained(&stream),
+        [
+            FrameDescriptor {
+                position: 0,
+                length: 384,
+                main_data_begin: 0
+            },
+            FrameDescriptor {
+                position: 384,
+                length: 576,
+                main_data_begin: 511
+            },
+        ]
+    );
+    assert_eq!(bytes_at(&stream, 0, 384), a);
+    assert_eq!(bytes_at(&stream, 384, 576), b);
+}
+
+#[test]
+fn a_change_of_sample_rate_or_version_keeps_the_history() {
+    let mut stream = Mp3Stream::<4096, { index_capacity(4096) }>::new();
+    let (a, a_info) = confirmed::<384>(CBR, 1, 0);
+    let (b, b_info) = confirmed::<417>(CBR_44, 2, 0);
+    let (c, c_info) = confirmed::<24>(SHORT, 3, 0);
+    assert!(stream.push_frame(&a, a_info));
+    // A consumer opened on the 48 kHz frame, before the changes.
+    let consumer = stream.open_consumer(OriginPolicy::new(384, 0)).unwrap();
+    assert_eq!(consumer.origin().position, 0);
+    assert!(stream.push_frame(&b, b_info)); // 44.1 kHz
+    assert!(stream.push_frame(&c, c_info)); // MPEG-2, 24 kHz
+    let positions: Vec<_> = stream.frames().map(|f| (f.position, f.length)).collect();
+    assert_eq!(positions, [(0, 384), (384, 417), (801, 24)]);
+    // The same consumer reads the three frames, intact, through the changes.
+    let mut out = [0; 825];
+    assert_eq!(stream.read(&consumer, 0, &mut out), Ready);
+    assert_eq!(out[..], [&a[..], &b[..], &c[..]].concat()[..]);
+}
+
+#[test]
+fn an_invalid_or_oversized_frame_is_rejected_without_any_change() {
+    let mut stream = Mp3Stream::<1024, { index_capacity(1024) }>::new();
+    let (a, a_info) = confirmed::<384>(CBR, 1, 0);
+    assert!(stream.push_frame(&a, a_info));
+    // `push` holds a complete frame awaiting its next header.
+    let (p, _) = confirmed::<384>(CBR, 9, 0);
+    assert_eq!(stream.push(&p).accepted, 0);
+    let before = (stream.written(), retained(&stream));
+
+    let (b, b_info) = confirmed::<384>(CBR, 2, 0);
+    let mut no_sync = b;
+    no_sync[1] = 0x1b;
+    let (big, big_info) = confirmed::<1440>([0xff, 0xfb, 0xe8, 0], 3, 0); // 320 kbit/s, 32 kHz: 1,440 bytes, more than the window
+    for (bytes, info) in [
+        (&b[..383], b_info),
+        (
+            &b[..],
+            FrameInfo {
+                length: 383,
+                ..b_info
+            },
+        ),
+        (&no_sync[..], b_info),
+        (
+            &[][..],
+            FrameInfo {
+                length: 0,
+                ..b_info
+            },
+        ),
+        (&big[..], big_info),
+    ] {
+        assert!(!stream.push_frame(bytes, info));
+        assert_eq!((stream.written(), retained(&stream)), before);
+    }
+    assert_eq!(bytes_at(&stream, 0, 384), a);
+    // The `push` input is untouched too: the next header still publishes the held frame.
+    assert_eq!(stream.push(&CBR).accepted, 1);
+    assert_eq!(bytes_at(&stream, 384, 384), p);
+}
+
+#[test]
+fn push_frame_discards_unpublished_push_input_and_push_resumes_without_a_discontinuity() {
+    for held in [384, 100, 3] {
+        let mut stream = Mp3Stream::<4096, { index_capacity(4096) }>::new();
+        // `push` holds a complete frame (awaiting the next header) or part of one.
+        let (p, _) = confirmed::<384>(CBR, 9, 0);
+        assert_eq!(stream.push(&p[..held]).accepted, 0);
+        let (a, a_info) = confirmed::<384>(CBR, 1, 0);
+        assert!(stream.push_frame(&a, a_info));
+        // `push` input again: the held bytes are gone, never published late, twice or before `a`.
+        let (c, _) = confirmed::<384>(CBR, 3, 0);
+        let (d, _) = confirmed::<384>(CBR, 4, 0);
+        let report = stream.push(&[&c[..], &d[..], &CBR[..]].concat());
+        assert_eq!((report.accepted, report.rejected), (2, 0));
+        let positions: Vec<_> = stream.frames().map(|f| f.position).collect();
+        assert_eq!(positions, [0, 384, 768], "held={held}");
+        assert_eq!(
+            bytes_at(&stream, 0, 1152),
+            [&a[..], &c[..], &d[..]].concat()
+        );
+        // No segment closed: `a` stays readable through a consumer opened on it.
+        let consumer = stream.open_consumer(OriginPolicy::new(1152, 0)).unwrap();
+        let mut out = [0; 384];
+        assert_eq!(stream.read(&consumer, 0, &mut out), Ready);
+        assert_eq!(out, a);
+    }
+}
+
+#[test]
+fn push_after_push_frame_keeps_its_one_header_lookahead() {
+    let mut stream = Mp3Stream::<4096, { index_capacity(4096) }>::new();
+    let (a, a_info) = confirmed::<384>(CBR, 1, 0);
+    assert!(stream.push_frame(&a, a_info));
+    let (c, _) = confirmed::<384>(CBR, 3, 0);
+    assert_eq!(
+        stream.push(&c).accepted,
+        0,
+        "the next header still confirms a pushed frame"
+    );
+    assert_eq!(stream.written(), 384);
+    assert_eq!(stream.push(&CBR).accepted, 1);
+    assert_eq!(bytes_at(&stream, 384, 384), c);
+}

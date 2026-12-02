@@ -9,6 +9,21 @@ and `main_data_begin`. Frames are stored in an `iobewi-rolling-stream`
 `RollingBuffer` and expire whole: once any byte of a frame is needed for newer
 audio, its descriptor and all its bytes become unavailable together.
 
+## Frames confirmed by the caller
+
+A producer that already frames its input with `iobewi-mp3-framer` hands each
+confirmed frame to `push_frame(frame, info)`. The frame is published at once,
+through the same commit as `push`, without waiting for the next header and
+without a compatibility check against the previous frame: a change of sample
+rate or MPEG version keeps the retained history. Only the length
+(`info.length`) and the sync word are checked; otherwise, or if the frame
+exceeds the window, nothing changes. Validating the frame and its `FrameInfo`
+is the caller's responsibility: the metadata, `main_data_begin` included, is
+stored as given.
+Publishing discards whatever `push` still holds unpublished, so a frame is
+never published late, twice or out of order; the next `push` resynchronizes
+without closing the segment. Use one input path per producer.
+
 ## Origins and reads
 
 `OriginPolicy::new(nominal_lead, minimum_available)` chooses a complete retained

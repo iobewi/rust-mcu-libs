@@ -1,9 +1,10 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
-use iobewi_mp3_framer::{FrameInfo, Framer, FramerEvent, MIN_FRAME_LEN};
+use iobewi_mp3_framer::{Framer, FramerEvent, MIN_FRAME_LEN};
 use iobewi_rolling_stream::RollingBuffer;
 
+pub use iobewi_mp3_framer::FrameInfo;
 pub use iobewi_rolling_stream::ReadStatus;
 
 /// Index entries for which the byte window, never the index, bounds retention,
@@ -111,6 +112,29 @@ impl<const N: usize, const INDEX: usize> Mp3Stream<N, INDEX> {
             FramerEvent::Discontinuity => window.discontinuity(),
         });
         report
+    }
+
+    /// Publish at once one frame already confirmed by the caller's framer.
+    ///
+    /// Only two checks are made: `frame.len() == info.length` and `frame` starts with an MPEG sync
+    /// word (eleven set bits). The header is not parsed and the frame is not confirmed again:
+    /// validating the frame and its `FrameInfo` is the caller's responsibility, and the metadata,
+    /// `main_data_begin` included, is stored as given. No compatibility with the previous frame is
+    /// required, so a change of sample rate or version keeps the retained history; no segment closes.
+    ///
+    /// Returns `false` and changes nothing, published frames and `push` input alike, when a check
+    /// fails or the frame exceeds the window or the position space. Once the frame is published,
+    /// input that `push` holds and has not published (an incomplete frame, or a complete one
+    /// awaiting the next header) is discarded, so it is never published after this frame; the next
+    /// `push` searches for synchronization again, without a discontinuity.
+    pub fn push_frame(&mut self, frame: &[u8], info: FrameInfo) -> bool {
+        let coherent =
+            frame.len() == info.length && frame.len() >= 4 && frame[0] == 0xff && frame[1] >= 0xe0;
+        if !coherent || !self.window.push_frame(frame, info) {
+            return false;
+        }
+        self.framer.reset();
+        true
     }
 
     /// Discard incomplete input and start a segment at the current write position.
