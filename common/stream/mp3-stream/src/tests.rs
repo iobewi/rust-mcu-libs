@@ -304,3 +304,68 @@ fn oversized_frame_commits_neither_bytes_nor_descriptor() {
     assert_eq!(stream.read_at(384, &mut out), Ready);
     assert_eq!(out, next);
 }
+
+#[test]
+fn reduced_index_bounds_retention_by_frame_count() {
+    const INDEX: usize = 4;
+    let mut stream = Mp3Stream::<1536, INDEX>::new();
+    let small = frame::<MIN_FRAME_LEN>(SHORT, 7, 0);
+    for _ in 0..10 {
+        stream.push(&small);
+    }
+    assert_eq!(stream.push(&SHORT).accepted, 1);
+    let len = MIN_FRAME_LEN as u64;
+    assert_eq!(stream.written(), 10 * len);
+    let frames: Vec<_> = stream.frames().collect();
+    assert_eq!(frames.len(), INDEX);
+    assert_eq!(frames[0].position, 6 * len);
+
+    let mut out = [0xaa; MIN_FRAME_LEN];
+    assert_eq!(stream.read_at(5 * len, &mut out), Expired);
+    assert!(out.iter().all(|&b| b == 0));
+    assert_eq!(stream.read_at(6 * len, &mut out), Ready);
+    assert_eq!(out, small);
+    assert_eq!(stream.read_at(10 * len, &mut out), Pending);
+}
+
+#[test]
+fn origin_minimum_beyond_index_retention_has_no_origin() {
+    const INDEX: usize = 4;
+    let mut stream = Mp3Stream::<1536, INDEX>::new();
+    let small = frame::<MIN_FRAME_LEN>(SHORT, 7, 0);
+    for _ in 0..10 {
+        stream.push(&small);
+    }
+    stream.push(&SHORT);
+    let retained = INDEX as u64 * MIN_FRAME_LEN as u64;
+    let oldest = stream.frames().next().unwrap();
+    assert_eq!(
+        stream.select_origin(OriginPolicy::new(retained, retained)),
+        Some(oldest)
+    );
+    assert_eq!(
+        stream.select_origin(OriginPolicy::new(retained, retained + 1)),
+        None
+    );
+    assert_eq!(
+        stream.select_origin(OriginPolicy::new(retained, retained + 1).with_fallback(u64::MAX)),
+        None
+    );
+}
+
+#[test]
+fn mpeg1_minimum_frame_sizing_keeps_the_byte_window_binding() {
+    const CAPACITY: usize = 96 * 1024;
+    const MPEG1_MIN: usize = 96; // MPEG-1, 32 kbit/s, 48 kHz: the shortest MPEG-1 frame
+    const INDEX: usize = CAPACITY / MPEG1_MIN;
+    assert_eq!(INDEX, 1024);
+    let header = [0xff, 0xfb, 0x14, 0];
+    let mut stream = Mp3Stream::<CAPACITY, INDEX>::new();
+    let shortest = frame::<MPEG1_MIN>(header, 3, 0);
+    for _ in 0..INDEX + 10 {
+        stream.push(&shortest);
+    }
+    let oldest = stream.frames().next().unwrap().position;
+    assert_eq!(stream.frames().count(), INDEX);
+    assert_eq!(stream.written() - oldest, CAPACITY as u64);
+}

@@ -58,21 +58,67 @@ synchronization when sharing the stream. Production requires `&mut`, reads
 require `&self`, and the stream holds no per-reader state. A reader can be
 created, resynchronized or dropped without changing producer progress.
 
-The index has exactly `index_capacity(N) = N / 24` entries, so for MPEG frames
-the byte window, not the index, bounds retention. The framer's
-minimum supported frame length is 24 bytes. Each retained frame has a four-byte
-entry for its length and reservoir offset. Absolute positions are derived by
-walking the entries from the oldest complete frame. Expired entries leave
-before insertion so even a full index has room for the incoming frame.
-Origin selection is linear in the number of retained frames and uses constant
-auxiliary memory. Reads use the rolling window's existing wraparound copy.
+Retained frames are bounded by both the byte window `N` and the index of
+`INDEX` entries: the oldest frame expires, whole, when either is full. Each
+retained frame has a four-byte entry for its length and reservoir offset.
+Absolute positions are derived by walking the entries from the oldest complete
+frame. Expired entries leave before insertion so even a full index has room
+for the incoming frame. Origin selection is linear in the number of retained
+frames and uses constant auxiliary memory. Reads use the rolling window's
+existing wraparound copy.
 
-For 96 KiB of audio this is 4,096 entries, or exactly 16 KiB for the table,
-plus the rolling and index bookkeeping and the framer's fixed scratch buffer.
-On `riscv32imc-unknown-none-elf`, Rust 1.99.1 reports
-`size_of::<Mp3Stream<98304, 4096>>() == 116184` bytes (about 113.5 KiB)
-and `size_of::<Consumer>() == 16` bytes. Caller buffers and consumer contexts
-are separate from the stream. Measure again for a different target or compiler.
+## Sizing the index
+
+`Mp3Stream::<N, INDEX>::new()` accepts any `INDEX > 0`. A frame expires, whole,
+when the incoming frame would exceed either limit: the `N` bytes of the window
+or the `INDEX` entries of the index. Two sizing rules answer different
+questions:
+
+- **No extra expiry from a full index.** If no frame of the stream is shorter
+  than `L` bytes, `INDEX >= floor(N / L)` guarantees that the index never
+  causes additional frame expiry beyond that required by the byte capacity,
+  whatever the frame sequence, VBR included. `index_capacity(N) = N / 24`
+  is this rule for the framer's minimum supported frame of 24 bytes; it is the
+  historical sizing and stays valid. For MPEG-1 Layer III at 32, 44.1 or
+  48 kHz, no frame is shorter than 96 bytes, so `N / 96` gives the same
+  guarantee for those streams.
+- **Average-based sizing.** `INDEX = N / A`, with `A` the average frame size of
+  the expected streams, keeps the index from filling first on average only. In
+  VBR, a run of frames shorter than `A` fills the index first and frames
+  expire earlier. It is a capacity estimate, not a guarantee.
+
+Neither rule guarantees `N` retained bytes. Frames expire whole, so the
+retained bytes can stay below `N` even when the index is large enough. With
+`N = 98,304`, `INDEX = 1,024` and frames of 576 bytes, 170 frames fit and
+97,920 bytes are retained. When the index is full, the retained bytes are the
+sum of the last `INDEX` frame lengths.
+
+`select_origin()` only considers retained frames, and `minimum_available` is
+measured from a frame to the live edge. A policy whose `minimum_available`
+exceeds what is actually retained returns no origin. Once frames have started
+to expire in the current segment, at least `N - M + 1` bytes are retained when
+the index cannot fill first, with `M` the longest frame of the stream; when it
+can, the bound is the smaller of that and `INDEX` times the shortest frame.
+Choose `minimum_available` within that bound.
+
+The playing time retained follows the number of frames actually retained,
+whichever limit expired the older ones. Each MPEG Layer III frame lasts at
+least 24 ms (1,152 samples at 48 kHz or 576 at 24 kHz). `INDEX` is only an
+upper bound on that count: a full index of 1,024 frames lasts at least 24.576 s,
+but fewer frames may be retained.
+
+Measured with Rust 1.99.1 on `riscv32imc-unknown-none-elf`, including the
+framer's fixed scratch buffer:
+
+| Type | Bytes |
+| --- | --- |
+| `Mp3Stream<98304, 4096>` (`index_capacity`) | 116,184 |
+| `Mp3Stream<98304, 1024>` (`N / 96`) | 103,896 |
+| `Mp3Stream<98304, 512>` | 101,848 |
+| `Consumer` | 16 |
+
+Caller buffers and consumer contexts are separate from the stream. Measure
+again for a different target or compiler.
 
 ## Example
 

@@ -6,7 +6,8 @@ use iobewi_rolling_stream::RollingBuffer;
 
 pub use iobewi_rolling_stream::ReadStatus;
 
-/// Number of index entries needed for a byte window of this capacity.
+/// Index entries for which the byte window, never the index, bounds retention,
+/// whatever the MPEG frame sizes. Any `INDEX > 0` is accepted; see the README.
 pub const fn index_capacity(byte_capacity: usize) -> usize {
     byte_capacity / MIN_FRAME_LEN
 }
@@ -74,13 +75,14 @@ pub struct Mp3Stream<const N: usize, const INDEX: usize> {
 }
 
 impl<const N: usize, const INDEX: usize> Mp3Stream<N, INDEX> {
-    /// Requires room for at least one minimum-size MP3 frame and exactly
-    /// [`index_capacity(N)`](index_capacity) index entries.
+    /// Requires room for at least one minimum-size MP3 frame and at least one
+    /// index entry. With fewer than [`index_capacity(N)`](index_capacity) entries,
+    /// the index can bound retention before the byte window does.
     ///
     /// Frames larger than the byte window are rejected individually.
     pub const fn new() -> Self {
         assert!(N >= MIN_FRAME_LEN);
-        assert!(INDEX == index_capacity(N));
+        assert!(INDEX > 0);
         Self {
             framer: Framer::new(),
             window: Window {
