@@ -103,8 +103,9 @@ Choose `minimum_available` within that bound.
 
 The playing time retained follows the number of frames actually retained,
 whichever limit expired the older ones. Each MPEG Layer III frame lasts at
-least 24 ms (1,152 samples at 48 kHz or 576 at 24 kHz). `INDEX` frames, about
-24.6 s for `INDEX = 1,024`, is only an upper bound on that count.
+least 24 ms (1,152 samples at 48 kHz or 576 at 24 kHz). `INDEX` is only an
+upper bound on that count: a full index of 1,024 frames lasts at least 24.6 s,
+but fewer frames may be retained.
 
 Measured with Rust 1.99.1 on `riscv32imc-unknown-none-elf`, including the
 framer's fixed scratch buffer:
